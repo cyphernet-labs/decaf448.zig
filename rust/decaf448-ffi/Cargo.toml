@@ -1,0 +1,13 @@
+[package]
+name = "decaf448-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-level FFI bindings to the freestanding Zig libdecaf448 C library (RFC 9496 Decaf448)"
+keywords = ["cryptography", "ecc", "decaf448", "ffi", "no-std"]
+categories = ["cryptography", "external-ffi-bindings", "no-std", "no-std::no-alloc", "embedded"]
+links = "decaf448"
+build = "build.rs"

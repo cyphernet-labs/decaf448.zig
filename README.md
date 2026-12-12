@@ -3,7 +3,7 @@
 *__NB: The library has not undergone a full audit yet; use it at your own risks.
 It is strictly advised against using the library in any production system.__*
 
-A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting both a pure Zig module and a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`).
+A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), and a typed Python package (`decaf448`).
 
 Designed for security-critical systems and bare-metal embedded targets:
 
@@ -142,6 +142,53 @@ All 21 exported symbols use typed wrapper structs (`decaf448_scalar_t`, `decaf44
 - **Memory wiping (1)**: `decaf448_zeroize`
 
 Status codes (`decaf448_status_t`): `DECAF448_OK (0)`, `DECAF448_ERR_NULL_PTR (-1)`, `DECAF448_ERR_INVALID_SCALAR (-2)`, `DECAF448_ERR_INVALID_ELEMENT (-3)`, `DECAF448_ERR_INVALID_KEY (-4)`, `DECAF448_ERR_INVALID_TWEAK (-5)`, `DECAF448_ERR_NOT_EQUAL (-6)`.
+
+### Rust Crates (`rust/decaf448-ffi` & `rust/decaf448`)
+
+The `rust/` Cargo workspace provides both raw `#![no_std]` C ABI bindings (`decaf448-ffi`) and a high-level `#![no_std]`-compatible Rust crate (`decaf448`) with arithmetic operator traits, redacted `Debug` formatting, and automatic secret zeroization on `Drop`:
+
+```rust
+use decaf448::{SecretKey, Tweak};
+
+let sk = SecretKey::from_bytes_wide(&[42u8; 112])?;
+let pk = sk.public_key();
+
+let tweak = Tweak::from_bytes_wide(&[7u8; 112]);
+let child_sk = sk.tweak_add(&tweak)?;
+let child_pk = pk.tweak_add(&tweak)?;
+assert_eq!(child_sk.public_key(), child_pk);
+```
+
+Run the Rust workspace tests and `no_std` check:
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --workspace
+cargo check --manifest-path rust/Cargo.toml --workspace --no-default-features
+```
+
+### Python Package (`python/` — `decaf448`)
+
+The `python/` directory provides a native `abi3` (Python 3.9+) PyO3/Maturin extension package `decaf448` with full PEP 561 `.pyi` type stubs:
+
+```python
+import os
+from decaf448 import SecretKey, Tweak
+
+sk = SecretKey.from_bytes_wide(os.urandom(112))
+pk = sk.public_key()
+
+tweak = Tweak.from_bytes_wide(os.urandom(112))
+assert sk.tweak_add(tweak).public_key() == pk.tweak_add(tweak)
+```
+
+Build and test with `uv` and `maturin`:
+
+```sh
+cd python
+uv venv .venv --python 3.12
+uv tool run maturin develop --uv
+.venv/bin/python -m unittest discover -s tests -v
+```
 
 ---
 

@@ -1,0 +1,18 @@
+[package]
+name = "decaf448-py"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+authors = ["Dr Maxim Orlovsky <orlovsky@cyphernet.io>"]
+license = "Apache-2.0"
+repository = "https://github.com/cyphernet-labs/decaf448.zig"
+description = "PyO3 Python extension module for the RFC 9496 Decaf448 group"
+publish = false
+
+[lib]
+name = "_decaf448"
+crate-type = ["cdylib"]
+
+[dependencies]
+decaf448 = { path = "../rust/decaf448" }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }

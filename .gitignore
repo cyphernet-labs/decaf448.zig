@@ -7,3 +7,16 @@ build/
 build-*/
 docgen_tmp/
 .zbscanhelper.zig
+rust/target/
+python/target/
+python/dist/
+python/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+*.whl
+*.so
+*.dylib
+*.pyd
