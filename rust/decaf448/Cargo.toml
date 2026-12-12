@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 description = "RFC 9496 Decaf448 prime-order elliptic curve group, scalar arithmetic, key derivation, and homomorphic additive tweaking"
 keywords = ["cryptography", "ecc", "decaf448", "ed448", "no-std"]
 categories = ["cryptography", "no-std", "no-std::no-alloc", "embedded"]

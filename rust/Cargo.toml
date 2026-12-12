@@ -12,3 +12,4 @@ rust-version = "1.85.0"
 authors = ["Dr Maxim Orlovsky <orlovsky@cyphernet.io>"]
 license = "Apache-2.0"
 repository = "https://github.com/cyphernet-labs/decaf448.zig"
+readme = "README.md"

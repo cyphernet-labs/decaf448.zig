@@ -2,26 +2,20 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn locate_repo_root(manifest_dir: &Path) -> PathBuf {
+fn locate_repo_root(manifest_dir: &Path) -> Option<PathBuf> {
     // Support packaged/vendored layout (`<crate>/zig/src/c_api.zig`) first,
     // then in-repository layout (`<repo>/src/c_api.zig`).
     let vendored = manifest_dir.join("zig");
     if vendored.join("src/c_api.zig").is_file() {
-        return vendored;
+        return Some(vendored);
     }
 
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("failed to resolve repository root from rust/decaf448-ffi");
+    let repo_root = manifest_dir.parent().and_then(Path::parent)?;
     if repo_root.join("src/c_api.zig").is_file() {
-        return repo_root.to_path_buf();
+        return Some(repo_root.to_path_buf());
     }
 
-    panic!(
-        "unable to locate src/c_api.zig relative to {}",
-        manifest_dir.display()
-    );
+    None
 }
 
 fn zig_target_triple() -> String {
@@ -118,9 +112,11 @@ fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let zig_root = locate_repo_root(&manifest_dir);
-    let include_dir = zig_root.join("include");
-    if include_dir.is_dir() {
-        println!("cargo:include={}", include_dir.display());
+    if let Some(ref root) = zig_root {
+        let include_dir = root.join("include");
+        if include_dir.is_dir() {
+            println!("cargo:include={}", include_dir.display());
+        }
     }
 
     // Allow linking against a prebuilt static library when DECAF448_LIB_DIR is provided.
@@ -132,6 +128,13 @@ fn main() {
             return;
         }
     }
+
+    let zig_root = zig_root.unwrap_or_else(|| {
+        panic!(
+            "unable to locate src/c_api.zig relative to {}",
+            manifest_dir.display()
+        )
+    });
 
     for rel in [
         "src/c_api.zig",
