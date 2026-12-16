@@ -1,0 +1,1020 @@
+//! Constant-time Goldilocks prime field arithmetic (`F_p`) for Decaf448 (RFC 9496)
+//! written in pure zero-`var`, memory-safe Gig.
+//!
+//! Prime modulus:
+//!   p = 2^448 - 2^224 - 1 = phi^2 - phi - 1,   where phi = 2^224.
+//!
+//! Representation:
+//!   Each field element `Fe` stores 16 unsigned radix-2^28 limbs in little-endian
+//!   order (`limbs[0..8]` = low half a0, `limbs[8..16]` = high half a1), so:
+//!     val(a) = sum_{i=0}^{15} limbs[i] * 2^(28*i) = a0 + phi * a1.
+//!   Because 2 limbs = 56 bits = 7 bytes, canonical 56-byte serialization packs
+//!   and unpacks cleanly across 8 aligned 7-byte chunks.
+//!
+//! Normalization invariant:
+//!   Every `Fe` accepted and returned by every operation satisfies:
+//!     0 <= limbs[i] < 2^28  (0x1000_0000)   for all i in 0..16.
+//!   Consequently, 0 <= val(a) <= 2^448 - 1 < 2*p = 2^449 - 2^225 - 2, so:
+//!   - Karatsuba Goldilocks products fit strictly below 2^62 in `u64` (zero `u128`,
+//!     only widening `u32 * u32 -> u64` multiplies).
+//!   - Canonical reduction to `[0, p - 1]` requires at most one conditional
+//!     subtraction of `p`.
+//!
+//! Gig safety & constant-time guarantees:
+//!   - Pure immutable SSA values: zero `var`, zero `&mut`, zero heap allocation,
+//!     and `Fe` is naturally `Send` + `Sync` across `scope`/`spawn` coroutines.
+//!   - Zero `unsafe` in field arithmetic (all operations evaluate identically at
+//!     `comptime` and runtime); the sole `unsafe` blocks are the runtime volatile
+//!     mask barrier in `ctMask` and volatile byte wiping in `wipeRawBytes`.
+//!   - Zero secret-dependent branches, table lookups, or division instructions.
+
+const std = @import("std");
+
+/// Bit width and mask for each radix-2^28 limb.
+pub const LIMB_BITS: u5 = 28;
+pub const LIMB_MASK: u32 = (1 << LIMB_BITS) - 1; // 0x0FFF_FFFF
+const LIMB_MASK_64: u64 = LIMB_MASK;
+
+/// Radix-2^28 representation of `p = 2^448 - 2^224 - 1`.
+/// All limbs are `2^28 - 1` except limb 8 (weight `2^224`), which is `2^28 - 2`.
+pub const P_LIMBS: [16]u32 = .{
+    0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF,
+    0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF,
+    0x0FFF_FFFE, 0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF,
+    0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF, 0x0FFF_FFFF,
+};
+
+/// Radix-2^28 limbs of `2*p` used as a positive bias in constant-time subtraction.
+/// Since every normalized limb is `<= 2^28 - 1` and `2*p[i] >= 2^29 - 4`,
+/// `a[i] + 2*p[i] - b[i]` lies strictly in `[2^28 - 3, 3*2^28 - 3]` (no underflow).
+const TWO_P_LIMBS: [16]u32 = .{
+    0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE,
+    0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE,
+    0x1FFF_FFFC, 0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE,
+    0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE,
+};
+
+/// Converts a 1-bit condition (`0` or `1`) to an all-zeros (`0x0000_0000`) or
+/// all-ones (`0xFFFF_FFFF`) 32-bit mask via a `*raw const volatile u32` barrier.
+///
+/// SAFETY: `&mask` points to an initialized local `u32` on the current stack frame;
+/// reading it through a volatile raw pointer is valid and prevents optimizing
+/// backends from recovering the boolean origin and emitting secret branches.
+pub fn ctMask(cond: u1) u32 {
+    const mask: u32 = 0 -% @as(u32, cond);
+    if (@inComptime()) return mask;
+    return unsafe blk: {
+        const ptr: *raw const volatile u32 = @ptrCast(&mask);
+        break :blk ptr.*;
+    };
+}
+
+/// Overwrites `len` bytes starting at `ptr` with volatile zeros using an O(1)-stack
+/// tail-recursive loop so dead-store elimination cannot elide secret cleanup.
+///
+/// SAFETY: Caller guarantees `ptr[0..len]` is valid writable memory.
+pub unsafe fn wipeRawBytes(ptr: [*]raw u8, len: usize) void {
+    wipeRawBytesLoop(@ptrCast(ptr), len, 0);
+}
+
+unsafe fn wipeRawBytesLoop(ptr: [*]raw volatile u8, len: usize, idx: usize) void {
+    if (idx >= len) return;
+    ptr[idx] = 0;
+    tail return wipeRawBytesLoop(ptr, len, idx + 1);
+}
+
+/// Element of the Goldilocks prime field `F_p` (`p = 2^448 - 2^224 - 1`).
+///
+/// Invariant: all 16 limbs satisfy `0 <= limbs[i] < (1 << 28)` at all public
+/// function boundaries. Values may be weakly reduced in `[0, 2^448 - 1]`
+/// (strictly `< 2*p`) until canonicalized by `reduce` or `toBytes`.
+pub const Fe = struct {
+    limbs: [16]u32,
+
+    /// Additive identity `0` in `F_p`.
+    pub const zero: Fe = .{ .limbs = @splat(0) };
+
+    /// Multiplicative identity `1` in `F_p`.
+    pub const one: Fe = .{ .limbs = .{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+
+    /// Constructs a canonical field element from any 32-bit unsigned integer,
+    /// splitting bits `28..31` into `limbs[1]` so the `< 2^28` invariant holds.
+    pub fn fromU32(v: u32) Fe {
+        return .{
+            .limbs = .{
+                v & LIMB_MASK,
+                v >> LIMB_BITS,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            },
+        };
+    }
+
+    /// Constructs a field element from 16 radix-2^28 limbs.
+    ///
+    /// Inputs whose limbs are already `< 2^28` (including weakly-reduced values
+    /// in `[p, 2^448 - 1]`) are preserved bit-for-bit; any limb `>= 2^28` is
+    /// folded modulo `p` so the normalization invariant always holds.
+    pub fn fromLimbs(limbs: [16]u32) Fe {
+        return carryFold64(.{
+            limbs[0],  limbs[1],  limbs[2],  limbs[3],
+            limbs[4],  limbs[5],  limbs[6],  limbs[7],
+            limbs[8],  limbs[9],  limbs[10], limbs[11],
+            limbs[12], limbs[13], limbs[14], limbs[15],
+        });
+    }
+
+    /// Decodes a canonical 56-byte little-endian encoding of an element in
+    /// `[0, p - 1]` (RFC 9496 §5). Rejects any encoding `>= p` in constant time.
+    pub fn fromBytesCanonical(bytes: [56]u8) error{InvalidFieldElement}!Fe {
+        const limbs: [16]u32 = .{
+            unpackLo(&bytes, 0), unpackHi(&bytes, 0),
+            unpackLo(&bytes, 1), unpackHi(&bytes, 1),
+            unpackLo(&bytes, 2), unpackHi(&bytes, 2),
+            unpackLo(&bytes, 3), unpackHi(&bytes, 3),
+            unpackLo(&bytes, 4), unpackHi(&bytes, 4),
+            unpackLo(&bytes, 5), unpackHi(&bytes, 5),
+            unpackLo(&bytes, 6), unpackHi(&bytes, 6),
+            unpackLo(&bytes, 7), unpackHi(&bytes, 7),
+        };
+
+        // Constant-time strict comparison `limbs < p`:
+        // Final `borrow == 1` iff `limbs < p`.
+        const sub_res = subPLimbs(limbs);
+        if (ctMask(@truncate(sub_res.borrow)) == 0) {
+            return error.InvalidFieldElement;
+        }
+        return .{ .limbs = limbs };
+    }
+
+    /// Canonically reduces `self` modulo `p` into `[0, p - 1]` in constant time.
+    ///
+    /// After `carryFold32`, every limb is `< 2^28`, so `0 <= val(r) <= 2^448 - 1 < 2*p`.
+    /// One conditional subtraction of `p` yields `[0, p - 1]`.
+    pub fn reduce(self: Fe) Fe {
+        const r = carryFold32(self.limbs);
+        const sub_res = subPLimbs(r.limbs);
+        // borrow == 1 => r < p (keep r); borrow == 0 => r >= p (select r - p).
+        return ctSelect(.{ .limbs = sub_res.limbs }, r, @truncate(sub_res.borrow));
+    }
+
+    /// Serializes `self` into its unique canonical 56-byte little-endian
+    /// representation in `[0, p - 1]` (RFC 9496 §5).
+    pub fn toBytes(self: Fe) [56]u8 {
+        const r = self.reduce();
+        return packPair(r.limbs[0], r.limbs[1]) ++
+            packPair(r.limbs[2], r.limbs[3]) ++
+            packPair(r.limbs[4], r.limbs[5]) ++
+            packPair(r.limbs[6], r.limbs[7]) ++
+            packPair(r.limbs[8], r.limbs[9]) ++
+            packPair(r.limbs[10], r.limbs[11]) ++
+            packPair(r.limbs[12], r.limbs[13]) ++
+            packPair(r.limbs[14], r.limbs[15]);
+    }
+
+    /// Constant-time field addition `(self + other) mod p`.
+    /// Input limbs `< 2^28` => sums `<= 2^29 - 2` => output limbs `< 2^28`.
+    pub fn add(self: Fe, other: Fe) Fe {
+        return carryFold32(.{
+            self.limbs[0] + other.limbs[0],   self.limbs[1] + other.limbs[1],
+            self.limbs[2] + other.limbs[2],   self.limbs[3] + other.limbs[3],
+            self.limbs[4] + other.limbs[4],   self.limbs[5] + other.limbs[5],
+            self.limbs[6] + other.limbs[6],   self.limbs[7] + other.limbs[7],
+            self.limbs[8] + other.limbs[8],   self.limbs[9] + other.limbs[9],
+            self.limbs[10] + other.limbs[10], self.limbs[11] + other.limbs[11],
+            self.limbs[12] + other.limbs[12], self.limbs[13] + other.limbs[13],
+            self.limbs[14] + other.limbs[14], self.limbs[15] + other.limbs[15],
+        });
+    }
+
+    /// Constant-time field subtraction `(self - other) mod p`.
+    /// Adds `2*p` limbwise before subtracting `other`, keeping every limb
+    /// strictly in `[2^28 - 3, 3*2^28 - 3]` before folding back to `< 2^28`.
+    pub fn sub(self: Fe, other: Fe) Fe {
+        return carryFold32(.{
+            self.limbs[0] + TWO_P_LIMBS[0] - other.limbs[0],
+            self.limbs[1] + TWO_P_LIMBS[1] - other.limbs[1],
+            self.limbs[2] + TWO_P_LIMBS[2] - other.limbs[2],
+            self.limbs[3] + TWO_P_LIMBS[3] - other.limbs[3],
+            self.limbs[4] + TWO_P_LIMBS[4] - other.limbs[4],
+            self.limbs[5] + TWO_P_LIMBS[5] - other.limbs[5],
+            self.limbs[6] + TWO_P_LIMBS[6] - other.limbs[6],
+            self.limbs[7] + TWO_P_LIMBS[7] - other.limbs[7],
+            self.limbs[8] + TWO_P_LIMBS[8] - other.limbs[8],
+            self.limbs[9] + TWO_P_LIMBS[9] - other.limbs[9],
+            self.limbs[10] + TWO_P_LIMBS[10] - other.limbs[10],
+            self.limbs[11] + TWO_P_LIMBS[11] - other.limbs[11],
+            self.limbs[12] + TWO_P_LIMBS[12] - other.limbs[12],
+            self.limbs[13] + TWO_P_LIMBS[13] - other.limbs[13],
+            self.limbs[14] + TWO_P_LIMBS[14] - other.limbs[14],
+            self.limbs[15] + TWO_P_LIMBS[15] - other.limbs[15],
+        });
+    }
+
+    /// Constant-time additive inverse `(-self) mod p`.
+    pub fn neg(self: Fe) Fe {
+        return zero.sub(self);
+    }
+
+    /// Constant-time Karatsuba Goldilocks multiplication `(self * other) mod p`
+    /// using exclusively widening `u32 * u32 -> u64` products (zero `u128`).
+    pub fn mul(self: Fe, other: Fe) Fe {
+        const a0: [8]u32 = self.limbs[0..8].*;
+        const a1: [8]u32 = self.limbs[8..16].*;
+        const b0: [8]u32 = other.limbs[0..8].*;
+        const b1: [8]u32 = other.limbs[8..16].*;
+
+        const sa: [8]u32 = .{
+            a0[0] + a1[0], a0[1] + a1[1], a0[2] + a1[2], a0[3] + a1[3],
+            a0[4] + a1[4], a0[5] + a1[5], a0[6] + a1[6], a0[7] + a1[7],
+        };
+        const sb: [8]u32 = .{
+            b0[0] + b1[0], b0[1] + b1[1], b0[2] + b1[2], b0[3] + b1[3],
+            b0[4] + b1[4], b0[5] + b1[5], b0[6] + b1[6], b0[7] + b1[7],
+        };
+
+        const p0 = mul8(a0, b0);
+        const p1 = mul8(a1, b1);
+        const p2 = mul8(sa, sb);
+        return recombineKaratsuba(p0, p1, p2);
+    }
+
+    /// Constant-time multiplication `(self * k) mod p` by any `u32` scalar `k`.
+    /// Each limb product `limbs[i] * k <= (2^28 - 1) * (2^32 - 1) < 2^60 < 2^62`.
+    pub fn mulSmall(self: Fe, k: u32) Fe {
+        return carryFold64(.{
+            wmul(self.limbs[0], k),  wmul(self.limbs[1], k),
+            wmul(self.limbs[2], k),  wmul(self.limbs[3], k),
+            wmul(self.limbs[4], k),  wmul(self.limbs[5], k),
+            wmul(self.limbs[6], k),  wmul(self.limbs[7], k),
+            wmul(self.limbs[8], k),  wmul(self.limbs[9], k),
+            wmul(self.limbs[10], k), wmul(self.limbs[11], k),
+            wmul(self.limbs[12], k), wmul(self.limbs[13], k),
+            wmul(self.limbs[14], k), wmul(self.limbs[15], k),
+        });
+    }
+
+    /// Constant-time field squaring `(self^2) mod p` exploiting symmetry in the
+    /// three 8-limb Karatsuba sub-products (108 vs. 192 wide multiplies).
+    pub fn sq(self: Fe) Fe {
+        const a0: [8]u32 = self.limbs[0..8].*;
+        const a1: [8]u32 = self.limbs[8..16].*;
+        const sa: [8]u32 = .{
+            a0[0] + a1[0], a0[1] + a1[1], a0[2] + a1[2], a0[3] + a1[3],
+            a0[4] + a1[4], a0[5] + a1[5], a0[6] + a1[6], a0[7] + a1[7],
+        };
+
+        const p0 = sq8(a0);
+        const p1 = sq8(a1);
+        const p2 = sq8(sa);
+        return recombineKaratsuba(p0, p1, p2);
+    }
+
+    /// Computes `self^((p - 3) / 4) mod p`, used by RFC 9496 §5.2 `SQRT_RATIO_M1`.
+    ///
+    /// Exponent `(p - 3) / 4 = 2^446 - 2^222 - 1 = (2^223 - 1) * 2^223 + (2^222 - 1)`.
+    pub fn powP34(self: Fe) Fe {
+        const x1 = self;
+        const x2 = x1.sq().mul(x1);
+        const x3 = x2.sq().mul(x1);
+        const x6 = x3.sqn(3).mul(x3);
+        const x12 = x6.sqn(6).mul(x6);
+        const x18 = x12.sqn(6).mul(x6);
+        const x36 = x18.sqn(18).mul(x18);
+        const x37 = x36.sq().mul(x1);
+        const x74 = x37.sqn(37).mul(x37);
+        const x111 = x74.sqn(37).mul(x37);
+        const x222 = x111.sqn(111).mul(x111);
+        const x223 = x222.sq().mul(x1);
+        return x223.sqn(223).mul(x222);
+    }
+
+    /// Constant-time selection: returns `b` if `cond == 1`, `a` if `cond == 0`.
+    pub fn ctSelect(a: Fe, b: Fe, cond: u1) Fe {
+        const m = ctMask(cond);
+        return .{
+            .limbs = .{
+                a.limbs[0] ^ (m & (a.limbs[0] ^ b.limbs[0])),
+                a.limbs[1] ^ (m & (a.limbs[1] ^ b.limbs[1])),
+                a.limbs[2] ^ (m & (a.limbs[2] ^ b.limbs[2])),
+                a.limbs[3] ^ (m & (a.limbs[3] ^ b.limbs[3])),
+                a.limbs[4] ^ (m & (a.limbs[4] ^ b.limbs[4])),
+                a.limbs[5] ^ (m & (a.limbs[5] ^ b.limbs[5])),
+                a.limbs[6] ^ (m & (a.limbs[6] ^ b.limbs[6])),
+                a.limbs[7] ^ (m & (a.limbs[7] ^ b.limbs[7])),
+                a.limbs[8] ^ (m & (a.limbs[8] ^ b.limbs[8])),
+                a.limbs[9] ^ (m & (a.limbs[9] ^ b.limbs[9])),
+                a.limbs[10] ^ (m & (a.limbs[10] ^ b.limbs[10])),
+                a.limbs[11] ^ (m & (a.limbs[11] ^ b.limbs[11])),
+                a.limbs[12] ^ (m & (a.limbs[12] ^ b.limbs[12])),
+                a.limbs[13] ^ (m & (a.limbs[13] ^ b.limbs[13])),
+                a.limbs[14] ^ (m & (a.limbs[14] ^ b.limbs[14])),
+                a.limbs[15] ^ (m & (a.limbs[15] ^ b.limbs[15])),
+            },
+        };
+    }
+
+    /// Returns `true` iff `self == 0 (mod p)` in constant time.
+    pub fn isZero(self: Fe) bool {
+        const r = self.reduce();
+        const acc: u32 = r.limbs[0] | r.limbs[1] | r.limbs[2] | r.limbs[3] |
+            r.limbs[4] | r.limbs[5] | r.limbs[6] | r.limbs[7] |
+            r.limbs[8] | r.limbs[9] | r.limbs[10] | r.limbs[11] |
+            r.limbs[12] | r.limbs[13] | r.limbs[14] | r.limbs[15];
+        const eq_zero: u1 = @truncate(((acc | (0 -% acc)) >> 31) ^ 1);
+        return @as(u1, @truncate(ctMask(eq_zero))) != 0;
+    }
+
+    /// Returns `true` iff `self` is negative per RFC 9496 §2.1 `IS_NEGATIVE`,
+    /// i.e., the canonical representative in `[0, p - 1]` is odd (`LSB == 1`).
+    pub fn isNegative(self: Fe) bool {
+        const r = self.reduce();
+        const lsb: u1 = @truncate(r.limbs[0]);
+        return @as(u1, @truncate(ctMask(lsb))) != 0;
+    }
+
+    /// Constant-time non-negative representative per RFC 9496 §2.1 `CT_ABS`.
+    /// Negates `self` iff its canonical representative is odd (`LSB == 1`).
+    pub fn ctAbs(self: Fe) Fe {
+        const r = self.reduce();
+        const is_neg: u1 = @truncate(r.limbs[0]);
+        const neg_r = r.neg();
+        return ctSelect(r, neg_r, is_neg);
+    }
+
+    /// Constant-time equality modulo `p` (RFC 9496 §2.1 `CT_EQ`).
+    pub fn ctEql(self: Fe, other: Fe) bool {
+        return self.sub(other).isZero();
+    }
+
+    /// Computes `self^(2^n) mod p` via `n` repeated squarings with O(1) stack.
+    fn sqn(self: Fe, n: usize) Fe {
+        if (n == 0) return self;
+        tail return self.sq().sqn(n - 1);
+    }
+};
+
+// ============================================================================
+// Pure Zero-`var` Limb Packing, Karatsuba, and Carry-Folding Helpers
+// ============================================================================
+
+inline fn wmul(a: u32, b: u32) u64 {
+    return @as(u64, a) * @as(u64, b);
+}
+
+fn unpackLo(bytes: &[56]u8, g: usize) u32 {
+    const b = g * 7;
+    return @as(u32, bytes[b + 0]) |
+        (@as(u32, bytes[b + 1]) << 8) |
+        (@as(u32, bytes[b + 2]) << 16) |
+        (@as(u32, bytes[b + 3] & 0x0F) << 24);
+}
+
+fn unpackHi(bytes: &[56]u8, g: usize) u32 {
+    const b = g * 7;
+    return @as(u32, bytes[b + 3] >> 4) |
+        (@as(u32, bytes[b + 4]) << 4) |
+        (@as(u32, bytes[b + 5]) << 12) |
+        (@as(u32, bytes[b + 6]) << 20);
+}
+
+fn packPair(lo: u32, hi: u32) [7]u8 {
+    return .{
+        @truncate(lo),
+        @truncate(lo >> 8),
+        @truncate(lo >> 16),
+        @truncate((lo >> 24) | (hi << 4)),
+        @truncate(hi >> 4),
+        @truncate(hi >> 12),
+        @truncate(hi >> 20),
+    };
+}
+
+const SubPResult = struct {
+    limbs: [16]u32,
+    borrow: u32,
+};
+
+/// Subtracts `P_LIMBS` in radix `2^28` across all 16 limbs in constant time.
+/// Final `borrow == 1` iff `r < p`.
+fn subPLimbs(r: [16]u32) SubPResult {
+    const d0 = r[0] -% P_LIMBS[0];
+    const d1 = r[1] -% P_LIMBS[1] -% (d0 >> 31);
+    const d2 = r[2] -% P_LIMBS[2] -% (d1 >> 31);
+    const d3 = r[3] -% P_LIMBS[3] -% (d2 >> 31);
+    const d4 = r[4] -% P_LIMBS[4] -% (d3 >> 31);
+    const d5 = r[5] -% P_LIMBS[5] -% (d4 >> 31);
+    const d6 = r[6] -% P_LIMBS[6] -% (d5 >> 31);
+    const d7 = r[7] -% P_LIMBS[7] -% (d6 >> 31);
+    const d8 = r[8] -% P_LIMBS[8] -% (d7 >> 31);
+    const d9 = r[9] -% P_LIMBS[9] -% (d8 >> 31);
+    const d10 = r[10] -% P_LIMBS[10] -% (d9 >> 31);
+    const d11 = r[11] -% P_LIMBS[11] -% (d10 >> 31);
+    const d12 = r[12] -% P_LIMBS[12] -% (d11 >> 31);
+    const d13 = r[13] -% P_LIMBS[13] -% (d12 >> 31);
+    const d14 = r[14] -% P_LIMBS[14] -% (d13 >> 31);
+    const d15 = r[15] -% P_LIMBS[15] -% (d14 >> 31);
+
+    return .{
+        .limbs = .{
+            d0 & LIMB_MASK,  d1 & LIMB_MASK,  d2 & LIMB_MASK,  d3 & LIMB_MASK,
+            d4 & LIMB_MASK,  d5 & LIMB_MASK,  d6 & LIMB_MASK,  d7 & LIMB_MASK,
+            d8 & LIMB_MASK,  d9 & LIMB_MASK,  d10 & LIMB_MASK, d11 & LIMB_MASK,
+            d12 & LIMB_MASK, d13 & LIMB_MASK, d14 & LIMB_MASK, d15 & LIMB_MASK,
+        },
+        .borrow = d15 >> 31,
+    };
+}
+
+/// Schoolbook 8x8 limb product using exclusively `u32 * u32 -> u64` widens.
+/// For inputs `< 2^29`, every entry is `<= 8 * (2^29 - 2)^2 < 2^61 < 2^64`.
+fn mul8(a: [8]u32, b: [8]u32) [15]u64 {
+    return .{
+        wmul(a[0], b[0]),
+        wmul(a[0], b[1]) + wmul(a[1], b[0]),
+        wmul(a[0], b[2]) + wmul(a[1], b[1]) + wmul(a[2], b[0]),
+        wmul(a[0], b[3]) + wmul(a[1], b[2]) + wmul(a[2], b[1]) + wmul(a[3], b[0]),
+        wmul(a[0], b[4]) + wmul(a[1], b[3]) + wmul(a[2], b[2]) + wmul(a[3], b[1]) + wmul(a[4], b[0]),
+        wmul(a[0], b[5]) + wmul(a[1], b[4]) + wmul(a[2], b[3]) + wmul(a[3], b[2]) + wmul(a[4], b[1]) + wmul(a[5], b[0]),
+        wmul(a[0], b[6]) + wmul(a[1], b[5]) + wmul(a[2], b[4]) + wmul(a[3], b[3]) + wmul(a[4], b[2]) + wmul(a[5], b[1]) + wmul(a[6], b[0]),
+        wmul(a[0], b[7]) + wmul(a[1], b[6]) + wmul(a[2], b[5]) + wmul(a[3], b[4]) + wmul(a[4], b[3]) + wmul(a[5], b[2]) + wmul(a[6], b[1]) + wmul(a[7], b[0]),
+        wmul(a[1], b[7]) + wmul(a[2], b[6]) + wmul(a[3], b[5]) + wmul(a[4], b[4]) + wmul(a[5], b[3]) + wmul(a[6], b[2]) + wmul(a[7], b[1]),
+        wmul(a[2], b[7]) + wmul(a[3], b[6]) + wmul(a[4], b[5]) + wmul(a[5], b[4]) + wmul(a[6], b[3]) + wmul(a[7], b[2]),
+        wmul(a[3], b[7]) + wmul(a[4], b[6]) + wmul(a[5], b[5]) + wmul(a[6], b[4]) + wmul(a[7], b[3]),
+        wmul(a[4], b[7]) + wmul(a[5], b[6]) + wmul(a[6], b[5]) + wmul(a[7], b[4]),
+        wmul(a[5], b[7]) + wmul(a[6], b[6]) + wmul(a[7], b[5]),
+        wmul(a[6], b[7]) + wmul(a[7], b[6]),
+        wmul(a[7], b[7]),
+    };
+}
+
+/// Symmetric 8-limb square using exclusively `u32 * u32 -> u64` widens.
+/// Requires `a[i] < 2^31` (holds since `sa[i] <= 2^29 - 2`, `2 * sa[i] < 2^30`).
+fn sq8(a: [8]u32) [15]u64 {
+    const d0: u32 = a[0] << 1;
+    const d1: u32 = a[1] << 1;
+    const d2: u32 = a[2] << 1;
+    const d3: u32 = a[3] << 1;
+    const d4: u32 = a[4] << 1;
+    const d5: u32 = a[5] << 1;
+    const d6: u32 = a[6] << 1;
+
+    return .{
+        wmul(a[0], a[0]),
+        wmul(d0, a[1]),
+        wmul(d0, a[2]) + wmul(a[1], a[1]),
+        wmul(d0, a[3]) + wmul(d1, a[2]),
+        wmul(d0, a[4]) + wmul(d1, a[3]) + wmul(a[2], a[2]),
+        wmul(d0, a[5]) + wmul(d1, a[4]) + wmul(d2, a[3]),
+        wmul(d0, a[6]) + wmul(d1, a[5]) + wmul(d2, a[4]) + wmul(a[3], a[3]),
+        wmul(d0, a[7]) + wmul(d1, a[6]) + wmul(d2, a[5]) + wmul(d3, a[4]),
+        wmul(d1, a[7]) + wmul(d2, a[6]) + wmul(d3, a[5]) + wmul(a[4], a[4]),
+        wmul(d2, a[7]) + wmul(d3, a[6]) + wmul(d4, a[5]),
+        wmul(d3, a[7]) + wmul(d4, a[6]) + wmul(a[5], a[5]),
+        wmul(d4, a[7]) + wmul(d5, a[6]),
+        wmul(d5, a[7]) + wmul(a[6], a[6]),
+        wmul(d6, a[7]),
+        wmul(a[7], a[7]),
+    };
+}
+
+/// Recombines Karatsuba Goldilocks sub-products `(P0, P1, P2)` using
+/// `phi^2 = phi + 1 (mod p)` and folds carries to `< 2^28`.
+fn recombineKaratsuba(p0: [15]u64, p1: [15]u64, p2: [15]u64) Fe {
+    return carryFold64(.{
+        p0[0] + p1[0] + (p2[8] - p0[8]),
+        p0[1] + p1[1] + (p2[9] - p0[9]),
+        p0[2] + p1[2] + (p2[10] - p0[10]),
+        p0[3] + p1[3] + (p2[11] - p0[11]),
+        p0[4] + p1[4] + (p2[12] - p0[12]),
+        p0[5] + p1[5] + (p2[13] - p0[13]),
+        p0[6] + p1[6] + (p2[14] - p0[14]),
+        p0[7] + p1[7],
+        p1[8] + (p2[0] - p0[0]) + p2[8],
+        p1[9] + (p2[1] - p0[1]) + p2[9],
+        p1[10] + (p2[2] - p0[2]) + p2[10],
+        p1[11] + (p2[3] - p0[3]) + p2[11],
+        p1[12] + (p2[4] - p0[4]) + p2[12],
+        p1[13] + (p2[5] - p0[5]) + p2[13],
+        p1[14] + (p2[6] - p0[6]) + p2[14],
+        p2[7] - p0[7],
+    });
+}
+
+const Pass16U32 = struct { limbs: [16]u32, carry: u32 };
+const Pass8U32 = struct { limbs: [8]u32, carry: u32 };
+
+fn pass16U32(t: [16]u32, c0: u32) Pass16U32 {
+    const s0 = c0 + t[0];
+    const s1 = (s0 >> LIMB_BITS) + t[1];
+    const s2 = (s1 >> LIMB_BITS) + t[2];
+    const s3 = (s2 >> LIMB_BITS) + t[3];
+    const s4 = (s3 >> LIMB_BITS) + t[4];
+    const s5 = (s4 >> LIMB_BITS) + t[5];
+    const s6 = (s5 >> LIMB_BITS) + t[6];
+    const s7 = (s6 >> LIMB_BITS) + t[7];
+    const s8 = (s7 >> LIMB_BITS) + t[8];
+    const s9 = (s8 >> LIMB_BITS) + t[9];
+    const s10 = (s9 >> LIMB_BITS) + t[10];
+    const s11 = (s10 >> LIMB_BITS) + t[11];
+    const s12 = (s11 >> LIMB_BITS) + t[12];
+    const s13 = (s12 >> LIMB_BITS) + t[13];
+    const s14 = (s13 >> LIMB_BITS) + t[14];
+    const s15 = (s14 >> LIMB_BITS) + t[15];
+    return .{
+        .limbs = .{
+            s0 & LIMB_MASK,  s1 & LIMB_MASK,  s2 & LIMB_MASK,  s3 & LIMB_MASK,
+            s4 & LIMB_MASK,  s5 & LIMB_MASK,  s6 & LIMB_MASK,  s7 & LIMB_MASK,
+            s8 & LIMB_MASK,  s9 & LIMB_MASK,  s10 & LIMB_MASK, s11 & LIMB_MASK,
+            s12 & LIMB_MASK, s13 & LIMB_MASK, s14 & LIMB_MASK, s15 & LIMB_MASK,
+        },
+        .carry = s15 >> LIMB_BITS,
+    };
+}
+
+fn pass8U32(t: [8]u32, c0: u32) Pass8U32 {
+    const s0 = c0 + t[0];
+    const s1 = (s0 >> LIMB_BITS) + t[1];
+    const s2 = (s1 >> LIMB_BITS) + t[2];
+    const s3 = (s2 >> LIMB_BITS) + t[3];
+    const s4 = (s3 >> LIMB_BITS) + t[4];
+    const s5 = (s4 >> LIMB_BITS) + t[5];
+    const s6 = (s5 >> LIMB_BITS) + t[6];
+    const s7 = (s6 >> LIMB_BITS) + t[7];
+    return .{
+        .limbs = .{
+            s0 & LIMB_MASK, s1 & LIMB_MASK, s2 & LIMB_MASK, s3 & LIMB_MASK,
+            s4 & LIMB_MASK, s5 & LIMB_MASK, s6 & LIMB_MASK, s7 & LIMB_MASK,
+        },
+        .carry = s7 >> LIMB_BITS,
+    };
+}
+
+/// Carry-folds 16 `u32` limbs (each `<= 3*2^28 - 3`) modulo `p` so every output
+/// limb is strictly `< 2^28`.
+fn carryFold32(acc: [16]u32) Fe {
+    const p1 = pass16U32(acc, 0);
+    const c1 = p1.carry;
+    const t1: [16]u32 = .{
+        p1.limbs[0] + c1, p1.limbs[1],  p1.limbs[2],  p1.limbs[3],
+        p1.limbs[4],      p1.limbs[5],  p1.limbs[6],  p1.limbs[7],
+        p1.limbs[8] + c1, p1.limbs[9],  p1.limbs[10], p1.limbs[11],
+        p1.limbs[12],     p1.limbs[13], p1.limbs[14], p1.limbs[15],
+    };
+
+    const p2 = pass16U32(t1, 0);
+    const c2 = p2.carry;
+    const f = pass8U32(p2.limbs[0..8].*, c2);
+    return .{
+        .limbs = .{
+            f.limbs[0],                 f.limbs[1],   f.limbs[2],   f.limbs[3],
+            f.limbs[4],                 f.limbs[5],   f.limbs[6],   f.limbs[7],
+            p2.limbs[8] + f.carry + c2, p2.limbs[9],  p2.limbs[10], p2.limbs[11],
+            p2.limbs[12],               p2.limbs[13], p2.limbs[14], p2.limbs[15],
+        },
+    };
+}
+
+const Pass16U64 = struct { limbs: [16]u64, carry: u64 };
+const Pass8U64 = struct { limbs: [8]u64, carry: u64 };
+
+fn pass16U64(t: [16]u64, c0: u64) Pass16U64 {
+    const s0 = c0 + t[0];
+    const s1 = (s0 >> LIMB_BITS) + t[1];
+    const s2 = (s1 >> LIMB_BITS) + t[2];
+    const s3 = (s2 >> LIMB_BITS) + t[3];
+    const s4 = (s3 >> LIMB_BITS) + t[4];
+    const s5 = (s4 >> LIMB_BITS) + t[5];
+    const s6 = (s5 >> LIMB_BITS) + t[6];
+    const s7 = (s6 >> LIMB_BITS) + t[7];
+    const s8 = (s7 >> LIMB_BITS) + t[8];
+    const s9 = (s8 >> LIMB_BITS) + t[9];
+    const s10 = (s9 >> LIMB_BITS) + t[10];
+    const s11 = (s10 >> LIMB_BITS) + t[11];
+    const s12 = (s11 >> LIMB_BITS) + t[12];
+    const s13 = (s12 >> LIMB_BITS) + t[13];
+    const s14 = (s13 >> LIMB_BITS) + t[14];
+    const s15 = (s14 >> LIMB_BITS) + t[15];
+    return .{
+        .limbs = .{
+            s0 & LIMB_MASK_64,  s1 & LIMB_MASK_64,  s2 & LIMB_MASK_64,  s3 & LIMB_MASK_64,
+            s4 & LIMB_MASK_64,  s5 & LIMB_MASK_64,  s6 & LIMB_MASK_64,  s7 & LIMB_MASK_64,
+            s8 & LIMB_MASK_64,  s9 & LIMB_MASK_64,  s10 & LIMB_MASK_64, s11 & LIMB_MASK_64,
+            s12 & LIMB_MASK_64, s13 & LIMB_MASK_64, s14 & LIMB_MASK_64, s15 & LIMB_MASK_64,
+        },
+        .carry = s15 >> LIMB_BITS,
+    };
+}
+
+fn pass8U64(t: [8]u64, c0: u64) Pass8U64 {
+    const s0 = c0 + t[0];
+    const s1 = (s0 >> LIMB_BITS) + t[1];
+    const s2 = (s1 >> LIMB_BITS) + t[2];
+    const s3 = (s2 >> LIMB_BITS) + t[3];
+    const s4 = (s3 >> LIMB_BITS) + t[4];
+    const s5 = (s4 >> LIMB_BITS) + t[5];
+    const s6 = (s5 >> LIMB_BITS) + t[6];
+    const s7 = (s6 >> LIMB_BITS) + t[7];
+    return .{
+        .limbs = .{
+            s0 & LIMB_MASK_64, s1 & LIMB_MASK_64, s2 & LIMB_MASK_64, s3 & LIMB_MASK_64,
+            s4 & LIMB_MASK_64, s5 & LIMB_MASK_64, s6 & LIMB_MASK_64, s7 & LIMB_MASK_64,
+        },
+        .carry = s7 >> LIMB_BITS,
+    };
+}
+
+/// Carry-folds 16 `u64` accumulators (each `< 2^62`) modulo `p` so every output
+/// limb is strictly `< 2^28`.
+fn carryFold64(acc: [16]u64) Fe {
+    const p1 = pass16U64(acc, 0);
+    const c1 = p1.carry;
+    const t1: [16]u64 = .{
+        p1.limbs[0] + c1, p1.limbs[1],  p1.limbs[2],  p1.limbs[3],
+        p1.limbs[4],      p1.limbs[5],  p1.limbs[6],  p1.limbs[7],
+        p1.limbs[8] + c1, p1.limbs[9],  p1.limbs[10], p1.limbs[11],
+        p1.limbs[12],     p1.limbs[13], p1.limbs[14], p1.limbs[15],
+    };
+
+    const p2 = pass16U64(t1, 0);
+    const c2 = p2.carry;
+    const f = pass8U64(p2.limbs[0..8].*, c2);
+    const s8 = f.carry + p2.limbs[8] + c2;
+    const l8 = s8 & LIMB_MASK_64;
+    const l9 = p2.limbs[9] + (s8 >> LIMB_BITS);
+
+    return .{
+        .limbs = .{
+            @truncate(f.limbs[0]),   @truncate(f.limbs[1]),   @truncate(f.limbs[2]),   @truncate(f.limbs[3]),
+            @truncate(f.limbs[4]),   @truncate(f.limbs[5]),   @truncate(f.limbs[6]),   @truncate(f.limbs[7]),
+            @truncate(l8),           @truncate(l9),           @truncate(p2.limbs[10]), @truncate(p2.limbs[11]),
+            @truncate(p2.limbs[12]), @truncate(p2.limbs[13]), @truncate(p2.limbs[14]), @truncate(p2.limbs[15]),
+        },
+    };
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+fn expectNormalized(fe: Fe) !void {
+    for (fe.limbs) |limb| {
+        try std.testing.expect(limb < (@as(u32, 1) << LIMB_BITS));
+    }
+}
+
+fn hexNibble(c: u8) u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => unreachable,
+    };
+}
+
+fn hexPrefix(comptime hex: []u8, comptime n: usize) [n]u8 {
+    if (n == 0) return .{};
+    const byte: u8 = (hexNibble(hex[2 * (n - 1)]) << 4) | hexNibble(hex[2 * (n - 1) + 1]);
+    return hexPrefix(hex, n - 1) ++ [1]u8{byte};
+}
+
+pub fn hexToBytes56(comptime hex: []u8) [56]u8 {
+    comptime {
+        if (hex.len != 112) @compileError("expected 112 hex characters");
+    }
+    return comptime hexPrefix(hex, 56);
+}
+
+test "ctMask values, comptime evaluation, and wipeRawBytes" {
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), ctMask(0));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), ctMask(1));
+
+    const cm0 = comptime ctMask(0);
+    const cm1 = comptime ctMask(1);
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), cm0);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), cm1);
+
+    const cell: struct { buf: [16]u8 } = .{ .buf = @splat(@truncate(ctMask(1))) };
+    const wiped = unsafe blk: {
+        const p: [*]raw u8 = @ptrCast(@constCast(&cell.buf));
+        wipeRawBytes(p + 2, 12);
+        const whole: *raw [16]u8 = @ptrCast(p);
+        break :blk whole.*;
+    };
+    try std.testing.expectEqual(@as(u8, 0xFF), wiped[0]);
+    try std.testing.expectEqual(@as(u8, 0xFF), wiped[1]);
+    for (wiped[2..14]) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
+    }
+    try std.testing.expectEqual(@as(u8, 0xFF), wiped[14]);
+    try std.testing.expectEqual(@as(u8, 0xFF), wiped[15]);
+}
+
+test "fromU32 and fromLimbs normalization" {
+    const a = Fe.fromU32(0);
+    try expectNormalized(a);
+    try std.testing.expect(a.isZero());
+
+    const b = Fe.fromU32(0xFFFF_FFFF);
+    try expectNormalized(b);
+    try std.testing.expectEqual(@as(u32, 0x0FFF_FFFF), b.limbs[0]);
+    try std.testing.expectEqual(@as(u32, 0x0000_000F), b.limbs[1]);
+    try std.testing.expect(b.toBytes()[0] == 0xFF and b.toBytes()[3] == 0xFF and b.toBytes()[4] == 0x00);
+
+    const fe_p = Fe.fromLimbs(P_LIMBS);
+    try expectNormalized(fe_p);
+    try std.testing.expectEqualSlices(u32, &P_LIMBS, &fe_p.limbs);
+    try std.testing.expect(fe_p.isZero());
+    try std.testing.expect(fe_p.reduce().ctEql(Fe.zero));
+
+    const big = Fe.fromLimbs(@splat(0xFFFF_FFFF));
+    try expectNormalized(big);
+}
+
+test "canonical encoding and boundary values (0, 1, p-1, p, p+1, 2^448-1)" {
+    const zero_bytes: [56]u8 = @splat(0);
+    const one_bytes: [56]u8 = [1]u8{1} ++ @as([55]u8, @splat(0));
+    const p_bytes = hexToBytes56(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff" ++
+            "feffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+    const p_minus_1_bytes = hexToBytes56(
+        "feffffffffffffffffffffffffffffffffffffffffffffffffffffff" ++
+            "feffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+    const p_plus_1_bytes: [56]u8 = @as([28]u8, @splat(0)) ++ @as([28]u8, @splat(0xFF));
+    const max_bytes: [56]u8 = @splat(0xFF);
+
+    const fe0 = try Fe.fromBytesCanonical(zero_bytes);
+    try expectNormalized(fe0);
+    try std.testing.expectEqual(zero_bytes, fe0.toBytes());
+    try std.testing.expect(fe0.ctEql(Fe.zero));
+
+    const fe1 = try Fe.fromBytesCanonical(one_bytes);
+    try expectNormalized(fe1);
+    try std.testing.expectEqual(one_bytes, fe1.toBytes());
+    try std.testing.expect(fe1.ctEql(Fe.one));
+
+    const fe_pm1 = try Fe.fromBytesCanonical(p_minus_1_bytes);
+    try expectNormalized(fe_pm1);
+    try std.testing.expectEqual(p_minus_1_bytes, fe_pm1.toBytes());
+    try std.testing.expect(fe_pm1.add(Fe.one).isZero());
+
+    try std.testing.expectError(error.InvalidFieldElement, Fe.fromBytesCanonical(p_bytes));
+    try std.testing.expectError(error.InvalidFieldElement, Fe.fromBytesCanonical(p_plus_1_bytes));
+    try std.testing.expectError(error.InvalidFieldElement, Fe.fromBytesCanonical(max_bytes));
+
+    const max_fe = Fe.fromLimbs(@splat(LIMB_MASK));
+    const max_red = max_fe.reduce();
+    try expectNormalized(max_red);
+    const expected_2_224: [56]u8 = @as([28]u8, @splat(0)) ++ [1]u8{1} ++ @as([27]u8, @splat(0));
+    try std.testing.expectEqual(expected_2_224, max_red.toBytes());
+
+    const p_plus_1_fe = Fe.fromLimbs(.{
+        0,         0,         0,         0,         0,         0,         0,         0,
+        LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK,
+    });
+    try std.testing.expectEqual(one_bytes, p_plus_1_fe.toBytes());
+}
+
+test "carry-fold worst-case double-wrap boundary chains" {
+    const all_max = Fe.fromLimbs(@splat(LIMB_MASK));
+    const tricky = Fe.fromLimbs(.{
+        LIMB_MASK, 0,         0,         0,         0,         0,         0,         0,
+        LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK,
+    });
+    const full_low_chain = Fe.fromLimbs(.{
+        LIMB_MASK - 1, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK,
+        LIMB_MASK,     LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK, LIMB_MASK,
+    });
+
+    const ops = [_]Fe{
+        all_max.add(tricky),
+        all_max.add(all_max),
+        all_max.add(full_low_chain),
+        all_max.sub(Fe.zero),
+        Fe.zero.sub(all_max),
+        all_max.mul(all_max),
+        all_max.sq(),
+        all_max.mulSmall(0xFFFF_FFFF),
+        tricky.mul(full_low_chain),
+    };
+    for (ops) |res| {
+        try expectNormalized(res);
+    }
+
+    const expected_sq: [56]u8 = [1]u8{1} ++ @as([27]u8, @splat(0)) ++ [1]u8{1} ++ @as([27]u8, @splat(0));
+    try std.testing.expectEqual(expected_sq, all_max.sq().toBytes());
+    try std.testing.expectEqual(expected_sq, all_max.mul(all_max).toBytes());
+}
+
+test "algebraic laws and reference arithmetic vectors" {
+    const a_bytes = hexToBytes56(
+        "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2" ++
+            "173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe",
+    );
+    const b_bytes = hexToBytes56(
+        "1d5287bcf1265b90c5fa2f6499ce03386da2d70c4176abe0154a7fb4" ++
+            "e91e5388bdf2275c91c6fb30659acf04396ea3d80d4277ace1164b80",
+    );
+    const c_bytes = hexToBytes56(
+        "99887766554433221100aabbccddeeff0123456789abcdef10203040" ++
+            "5060708090a0b0c0d0e0f00102030405060708090a0b0c0d0e0f1011",
+    );
+
+    const a = try Fe.fromBytesCanonical(a_bytes);
+    const b = try Fe.fromBytesCanonical(b_bytes);
+    const c = try Fe.fromBytesCanonical(c_bytes);
+    const pm1 = Fe.zero.sub(Fe.one);
+
+    try std.testing.expectEqual(hexToBytes56(
+        "2982dc3691eb449ff852ad0661bb156ec8227dd7308be43e99f24ca7" ++
+            "025bb40e69c31d77d02a85df3893ed46a0fa54af0963bc1671cb247f",
+    ), a.add(b).toBytes());
+    try std.testing.expectEqual(hexToBytes56(
+        "eeddcdbdad9d8e7e6d5d4d3e2e1e0efeedddcdbdae9e8d7d6d5e4e3e" ++
+            "2e1d0efeedddcdbead9d8d7d6e5e4e3d2e1e0efeeddecdbdad9d8e7e",
+    ), a.sub(b).toBytes());
+    try std.testing.expectEqual(hexToBytes56(
+        "4b9bd75258395f222397ce2d11ccab653b7f7d8705510965b359b415" ++
+            "9716ce471cee80ae0385d2a8e719dbf09d6cf6dce3e46c80bfe7d71a",
+    ), a.mul(b).toBytes());
+    try std.testing.expectEqual(hexToBytes56(
+        "123161365256e49d9a5c7992494018e9338f9cfd5341dda7383133e0" ++
+            "3bfda96e8e4cecb099d6961dae8bf9f6b15b3788919696bd3e5d5c7f",
+    ), a.sq().toBytes());
+    try std.testing.expectEqual(hexToBytes56(
+        "3cd7c356ea7d11a58f8a1db144d86b5651e4770b9f321d18ab3ed265" ++
+            "f27bdf7105992cc0aaa538cc5ff386716cff9226ba4d3833c659ed80",
+    ), a.mulSmall(39081).toBytes());
+    try std.testing.expectEqual(hexToBytes56(
+        "838484846c6b6b6b6c6c6c6c6b6b6b6c6c6c6c6b6b6b6c6c6c6c6b6b" ++
+            "f920466b6d6b6b6b6c6c6c6c6b6b6b6c6c6c6c6b6b6b6c6c6c6c6b6b",
+    ), a.mulSmall(0xFFFF_FFFF).toBytes());
+
+    try std.testing.expect(a.add(b).ctEql(b.add(a)));
+    try std.testing.expect(a.mul(b).ctEql(b.mul(a)));
+    try std.testing.expect(a.add(b).add(c).ctEql(a.add(b.add(c))));
+    try std.testing.expect(a.mul(b).mul(c).ctEql(a.mul(b.mul(c))));
+    try std.testing.expect(a.mul(b.add(c)).ctEql(a.mul(b).add(a.mul(c))));
+
+    try std.testing.expect(a.sub(b).add(b).ctEql(a));
+    try std.testing.expect(a.add(a.neg()).isZero());
+    try std.testing.expect(pm1.add(Fe.one).isZero());
+    try std.testing.expect(pm1.mul(pm1).ctEql(Fe.one));
+    try std.testing.expect(a.sq().ctEql(a.mul(a)));
+    try std.testing.expect(b.sq().ctEql(b.mul(b)));
+
+    for ([_]u32{ 0, 1, 2, 4, 39081, 39082, 0x0FFF_FFFF, 0x1000_0000, 0xFFFF_FFFF }) |k| {
+        const ms = a.mulSmall(k);
+        try expectNormalized(ms);
+        try std.testing.expect(ms.ctEql(a.mul(Fe.fromU32(k))));
+    }
+
+    try expectNormalized(a.add(b));
+    try expectNormalized(a.sub(b));
+    try expectNormalized(a.neg());
+    try expectNormalized(a.mul(b));
+    try expectNormalized(a.sq());
+    try expectNormalized(pm1);
+}
+
+test "powP34: RFC 9496 SQRT_MINUS_D, INVSQRT_MINUS_D, and Fermat inverse" {
+    const minus_d = Fe.fromU32(39081);
+
+    const raw_invsqrt = minus_d.powP34();
+    try expectNormalized(raw_invsqrt);
+    try std.testing.expectEqual(hexToBytes56(
+        "d3978747a14450ac0c6b610e86db4410ea45e03d1d818f41e5ad59d7" ++
+            "0da9452958d8a4c5f36a6fa5f83735f4a51cd46fa83fdd1dadf90b91",
+    ), raw_invsqrt.toBytes());
+
+    const invsqrt_minus_d = raw_invsqrt.ctAbs();
+    try expectNormalized(invsqrt_minus_d);
+    try std.testing.expect(!invsqrt_minus_d.isNegative());
+    try std.testing.expect(minus_d.mul(invsqrt_minus_d.sq()).ctEql(Fe.one));
+    try std.testing.expectEqual(hexToBytes56(
+        "2c6878b85ebbaf53f3949ef17924bbef15ba1fc2e27e70be1a52a628" ++
+            "f156bad6a7275b3a0c95905a07c8ca0b5ae32b9057c022e25206f46e",
+    ), invsqrt_minus_d.toBytes());
+
+    const sqrt_minus_d = minus_d.mul(minus_d.mul(Fe.one).powP34()).ctAbs();
+    try expectNormalized(sqrt_minus_d);
+    try std.testing.expect(!sqrt_minus_d.isNegative());
+    try std.testing.expect(sqrt_minus_d.sq().ctEql(minus_d));
+    try std.testing.expect(sqrt_minus_d.mul(invsqrt_minus_d).ctEql(Fe.one));
+    try std.testing.expectEqual(hexToBytes56(
+        "362757450fef429652ce20aaf67b3360d2de6efdf4669a83ba148c96" ++
+            "80d7a2644bd5b8a5b8a7f1a1a06aa22f728df63b68f724ebfb62d922",
+    ), sqrt_minus_d.toBytes());
+
+    const neg_one = Fe.zero.sub(Fe.one);
+    const r_nonsq = neg_one.mul(neg_one.mul(Fe.one).powP34());
+    try std.testing.expect(Fe.one.mul(r_nonsq.sq()).ctEql(neg_one.neg()));
+
+    const large_a = try Fe.fromBytesCanonical(hexToBytes56(
+        "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2" ++
+            "173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe",
+    ));
+    const large_b = try Fe.fromBytesCanonical(hexToBytes56(
+        "1d5287bcf1265b90c5fa2f6499ce03386da2d70c4176abe0154a7fb4" ++
+            "e91e5388bdf2275c91c6fb30659acf04396ea3d80d4277ace1164b80",
+    ));
+    try std.testing.expectEqual(hexToBytes56(
+        "2bfcbd297dd460909443be410b5b6fdb0cf70ec7f28b76be58623bdf" ++
+            "3195251dad8498efeccd7ffea8a92b470b3bdb85a7f07b546b804c40",
+    ), large_a.powP34().toBytes());
+
+    const samples = [_]Fe{
+        Fe.one,
+        Fe.fromU32(2),
+        Fe.fromU32(5),
+        minus_d,
+        Fe.fromU32(39082),
+        neg_one,
+        large_a,
+        large_b,
+    };
+    for (samples) |x| {
+        const e = x.powP34();
+        try expectNormalized(e);
+        const inv = x.mul(e.sq().sq());
+        try std.testing.expect(inv.mul(x).ctEql(Fe.one));
+    }
+
+    try std.testing.expect(Fe.zero.powP34().isZero());
+}
+
+test "isNegative, ctAbs, ctSelect, isZero, and ctEql" {
+    const pm1 = Fe.zero.sub(Fe.one);
+    const pm2 = Fe.zero.sub(Fe.fromU32(2));
+    const two = Fe.fromU32(2);
+
+    try std.testing.expect(!Fe.zero.isNegative());
+    try std.testing.expect(Fe.one.isNegative());
+    try std.testing.expect(!two.isNegative());
+    try std.testing.expect(!pm1.isNegative());
+    try std.testing.expect(pm2.isNegative());
+    try std.testing.expect(!Fe.fromLimbs(P_LIMBS).isNegative());
+
+    const abs0 = Fe.zero.ctAbs();
+    const abs1 = Fe.one.ctAbs();
+    const abspm1 = pm1.ctAbs();
+    const abs2 = two.ctAbs();
+    const abspm2 = pm2.ctAbs();
+    for ([_]Fe{ abs0, abs1, abspm1, abs2, abspm2 }) |v| {
+        try expectNormalized(v);
+        try std.testing.expect(!v.isNegative());
+    }
+    try std.testing.expect(abs0.ctEql(Fe.zero));
+    try std.testing.expect(abs1.ctEql(pm1));
+    try std.testing.expect(abspm1.ctEql(pm1));
+    try std.testing.expect(abs2.ctEql(two));
+    try std.testing.expect(abspm2.ctEql(two));
+
+    const x = Fe.fromU32(123456);
+    const y = Fe.fromU32(987654);
+    try std.testing.expect(Fe.ctSelect(x, y, 0).ctEql(x));
+    try std.testing.expect(Fe.ctSelect(x, y, 1).ctEql(y));
+
+    const unreduced_p = Fe.fromLimbs(P_LIMBS);
+    try std.testing.expect(Fe.zero.isZero());
+    try std.testing.expect(unreduced_p.isZero());
+    try std.testing.expect(!Fe.one.isZero());
+    try std.testing.expect(!pm1.isZero());
+    try std.testing.expect(unreduced_p.ctEql(Fe.zero));
+    try std.testing.expect(!Fe.one.ctEql(Fe.zero));
+    try std.testing.expect(!pm1.ctEql(Fe.one));
+}
+
+test "comptime Fe evaluation (for comptime generator construction)" {
+    const res = comptime blk: {
+        @setEvalBranchQuota(500_000);
+        const minus_d = Fe.fromU32(39081);
+        const invsqrt = minus_d.powP34().ctAbs();
+        const sqrt_val = minus_d.mul(invsqrt).ctAbs();
+        const check = sqrt_val.sq().sub(minus_d);
+        break :blk .{
+            .sqrt_bytes = sqrt_val.toBytes(),
+            .is_zero = check.isZero(),
+        };
+    };
+
+    try std.testing.expect(res.is_zero);
+    try std.testing.expectEqual(hexToBytes56(
+        "362757450fef429652ce20aaf67b3360d2de6efdf4669a83ba148c96" ++
+            "80d7a2644bd5b8a5b8a7f1a1a06aa22f728df63b68f724ebfb62d922",
+    ), res.sqrt_bytes);
+}

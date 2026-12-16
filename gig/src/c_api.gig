@@ -1,0 +1,503 @@
+//! Freestanding C ABI (`callconv(.c)`) exported by `libdecaf448` in Gig,
+//! matching `gig/include/decaf448.h` symbol-for-symbol and layout-for-layout.
+//!
+//! Safety boundary design:
+//! - Every `export` function is marked `pub unsafe export fn` because raw C
+//!   pointers (`?*raw T`, `?*raw const T`) cross the FFI boundary.
+//! - Inside each entry point, nullable pointers are checked immediately, raw
+//!   inputs are copied into safe Gig values (`SecretScalar` with automatic
+//!   volatile `deinit` wiping, `Element`, `[56]u8`), and outputs are staged
+//!   into stack values before writing to `out_ptr.*`, guaranteeing safe
+//!   in-place aliasing (`out == a`, `out == b`, `out_sk == sk`, `out_pk == pk`).
+
+const std = @import("std");
+const field = @import("field.gig");
+const scalar_mod = @import("scalar.gig");
+const Scalar = scalar_mod.Scalar;
+const SecretScalar = scalar_mod.SecretScalar;
+const decaf448 = @import("decaf448.gig");
+const Element = decaf448.Element;
+const keys = @import("keys.gig");
+
+// ============================================================================
+// Constants & Status Codes (must match gig/include/decaf448.h)
+// ============================================================================
+
+pub const DECAF448_SCALAR_LEN: usize = 56;
+pub const DECAF448_WIDE_SCALAR_LEN: usize = 112;
+pub const DECAF448_ELEMENT_LEN: usize = 56;
+pub const DECAF448_PUBKEY_LEN: usize = 56;
+
+pub const DECAF448_OK: c_int = 0;
+pub const DECAF448_ERR_NULL_PTR: c_int = -1;
+pub const DECAF448_ERR_INVALID_SCALAR: c_int = -2;
+pub const DECAF448_ERR_INVALID_ELEMENT: c_int = -3;
+pub const DECAF448_ERR_INVALID_KEY: c_int = -4;
+pub const DECAF448_ERR_INVALID_TWEAK: c_int = -5;
+pub const DECAF448_ERR_NOT_EQUAL: c_int = -6;
+
+// ============================================================================
+// Extern C Wrapper Structs (must match gig/include/decaf448.h)
+// ============================================================================
+
+pub const Decaf448Scalar = extern struct {
+    bytes: [DECAF448_SCALAR_LEN]u8,
+};
+
+pub const Decaf448WideScalar = extern struct {
+    bytes: [DECAF448_WIDE_SCALAR_LEN]u8,
+};
+
+pub const Decaf448Element = extern struct {
+    bytes: [DECAF448_ELEMENT_LEN]u8,
+};
+
+pub const Decaf448Seckey = extern struct {
+    bytes: [DECAF448_SCALAR_LEN]u8,
+};
+
+pub const Decaf448Pubkey = extern struct {
+    bytes: [DECAF448_PUBKEY_LEN]u8,
+};
+
+pub const Decaf448Tweak = extern struct {
+    bytes: [DECAF448_SCALAR_LEN]u8,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Decaf448Scalar) == 56 and @alignOf(Decaf448Scalar) == 1);
+    std.debug.assert(@sizeOf(Decaf448WideScalar) == 112 and @alignOf(Decaf448WideScalar) == 1);
+    std.debug.assert(@sizeOf(Decaf448Element) == 56 and @alignOf(Decaf448Element) == 1);
+    std.debug.assert(@sizeOf(Decaf448Seckey) == 56 and @alignOf(Decaf448Seckey) == 1);
+    std.debug.assert(@sizeOf(Decaf448Pubkey) == 56 and @alignOf(Decaf448Pubkey) == 1);
+    std.debug.assert(@sizeOf(Decaf448Tweak) == 56 and @alignOf(Decaf448Tweak) == 1);
+}
+
+const IDENTITY_BYTES: [DECAF448_ELEMENT_LEN]u8 = @splat(0);
+const GENERATOR_BYTES: [DECAF448_ELEMENT_LEN]u8 = decaf448.GENERATOR_BYTES;
+
+// ============================================================================
+// Scalar Arithmetic Exports
+// ============================================================================
+
+/// Validate that `s` is a canonical little-endian scalar in `[0, l - 1]`.
+pub unsafe export fn decaf448_scalar_validate(s: ?*raw const Decaf448Scalar) callconv(.c) c_int {
+    const s_ptr = s orelse return DECAF448_ERR_NULL_PTR;
+    const parsed = SecretScalar.fromBytesCanonical(s_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    parsed.zeroize();
+    return DECAF448_OK;
+}
+
+/// Reduce a 112-byte little-endian integer modulo `l` into a canonical 56-byte scalar.
+pub unsafe export fn decaf448_scalar_reduce_wide(
+    out: ?*raw Decaf448Scalar,
+    wide: ?*raw const Decaf448WideScalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const wide_ptr = wide orelse return DECAF448_ERR_NULL_PTR;
+
+    const reduced = SecretScalar.fromBytesWide(wide_ptr.bytes);
+    out_ptr.* = .{ .bytes = reduced.toBytes() };
+    return DECAF448_OK;
+}
+
+/// Compute `out = (a + b) mod l` for canonical scalars `a` and `b`.
+pub unsafe export fn decaf448_scalar_add(
+    out: ?*raw Decaf448Scalar,
+    a: ?*raw const Decaf448Scalar,
+    b: ?*raw const Decaf448Scalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+    const b_ptr = b orelse return DECAF448_ERR_NULL_PTR;
+
+    const sa = SecretScalar.fromBytesCanonical(a_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const sb = SecretScalar.fromBytesCanonical(b_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const sum = sa.add(&sb);
+    out_ptr.* = .{ .bytes = sum.toBytes() };
+    return DECAF448_OK;
+}
+
+/// Compute `out = (a - b) mod l` for canonical scalars `a` and `b`.
+pub unsafe export fn decaf448_scalar_sub(
+    out: ?*raw Decaf448Scalar,
+    a: ?*raw const Decaf448Scalar,
+    b: ?*raw const Decaf448Scalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+    const b_ptr = b orelse return DECAF448_ERR_NULL_PTR;
+
+    const sa = SecretScalar.fromBytesCanonical(a_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const sb = SecretScalar.fromBytesCanonical(b_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const diff = sa.sub(&sb);
+    out_ptr.* = .{ .bytes = diff.toBytes() };
+    return DECAF448_OK;
+}
+
+/// Compute `out = (a * b) mod l` for canonical scalars `a` and `b`.
+pub unsafe export fn decaf448_scalar_mul(
+    out: ?*raw Decaf448Scalar,
+    a: ?*raw const Decaf448Scalar,
+    b: ?*raw const Decaf448Scalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+    const b_ptr = b orelse return DECAF448_ERR_NULL_PTR;
+
+    const sa = SecretScalar.fromBytesCanonical(a_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const sb = SecretScalar.fromBytesCanonical(b_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const prod = sa.mul(&sb);
+    out_ptr.* = .{ .bytes = prod.toBytes() };
+    return DECAF448_OK;
+}
+
+/// Compute `out = (-a) mod l` for a canonical scalar `a`.
+pub unsafe export fn decaf448_scalar_neg(
+    out: ?*raw Decaf448Scalar,
+    a: ?*raw const Decaf448Scalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+
+    const sa = SecretScalar.fromBytesCanonical(a_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const neg = sa.neg();
+    out_ptr.* = .{ .bytes = neg.toBytes() };
+    return DECAF448_OK;
+}
+
+// ============================================================================
+// Decaf448 Prime-Order Group Exports
+// ============================================================================
+
+/// Write the canonical 56-byte encoding of the group identity element to `out`.
+pub unsafe export fn decaf448_element_identity(out: ?*raw Decaf448Element) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    out_ptr.* = .{ .bytes = IDENTITY_BYTES };
+    return DECAF448_OK;
+}
+
+/// Write the canonical 56-byte encoding of the RFC 9496 generator `G` to `out`.
+pub unsafe export fn decaf448_element_generator(out: ?*raw Decaf448Element) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    out_ptr.* = .{ .bytes = GENERATOR_BYTES };
+    return DECAF448_OK;
+}
+
+/// Validate that `elem` is a canonical RFC 9496 Decaf448 group element encoding.
+pub unsafe export fn decaf448_element_validate(elem: ?*raw const Decaf448Element) callconv(.c) c_int {
+    const elem_ptr = elem orelse return DECAF448_ERR_NULL_PTR;
+    _ = Element.decode(elem_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    return DECAF448_OK;
+}
+
+/// Validate and compare two canonical Decaf448 group elements `a` and `b` in constant time.
+pub unsafe export fn decaf448_element_equal(
+    a: ?*raw const Decaf448Element,
+    b: ?*raw const Decaf448Element,
+) callconv(.c) c_int {
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+    const b_ptr = b orelse return DECAF448_ERR_NULL_PTR;
+
+    const ea = Element.decode(a_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const eb = Element.decode(b_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    return if (ea.eql(eb)) DECAF448_OK else DECAF448_ERR_NOT_EQUAL;
+}
+
+/// Compute `out = a + b` in the Decaf448 group and write its canonical encoding.
+pub unsafe export fn decaf448_element_add(
+    out: ?*raw Decaf448Element,
+    a: ?*raw const Decaf448Element,
+    b: ?*raw const Decaf448Element,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+    const b_ptr = b orelse return DECAF448_ERR_NULL_PTR;
+
+    const ea = Element.decode(a_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const eb = Element.decode(b_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const encoded = ea.add(eb).encode();
+    out_ptr.* = .{ .bytes = encoded };
+    return DECAF448_OK;
+}
+
+/// Compute `out = a - b` in the Decaf448 group and write its canonical encoding.
+pub unsafe export fn decaf448_element_sub(
+    out: ?*raw Decaf448Element,
+    a: ?*raw const Decaf448Element,
+    b: ?*raw const Decaf448Element,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+    const b_ptr = b orelse return DECAF448_ERR_NULL_PTR;
+
+    const ea = Element.decode(a_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const eb = Element.decode(b_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const encoded = ea.sub(eb).encode();
+    out_ptr.* = .{ .bytes = encoded };
+    return DECAF448_OK;
+}
+
+/// Compute `out = -a` in the Decaf448 group and write its canonical encoding.
+pub unsafe export fn decaf448_element_neg(
+    out: ?*raw Decaf448Element,
+    a: ?*raw const Decaf448Element,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const a_ptr = a orelse return DECAF448_ERR_NULL_PTR;
+
+    const ea = Element.decode(a_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const encoded = ea.neg().encode();
+    out_ptr.* = .{ .bytes = encoded };
+    return DECAF448_OK;
+}
+
+/// Compute `out = scalar * point` in the Decaf448 group in constant time.
+pub unsafe export fn decaf448_element_scalarmul(
+    out: ?*raw Decaf448Element,
+    point: ?*raw const Decaf448Element,
+    s: ?*raw const Decaf448Scalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const point_ptr = point orelse return DECAF448_ERR_NULL_PTR;
+    const s_ptr = s orelse return DECAF448_ERR_NULL_PTR;
+
+    const ep = Element.decode(point_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    const sc = SecretScalar.fromBytesCanonical(s_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const encoded = ep.scalarMulSecret(&sc).encode();
+    out_ptr.* = .{ .bytes = encoded };
+    return DECAF448_OK;
+}
+
+/// Compute `out = scalar * G` in the Decaf448 group in constant time.
+pub unsafe export fn decaf448_element_scalarmul_base(
+    out: ?*raw Decaf448Element,
+    s: ?*raw const Decaf448Scalar,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return DECAF448_ERR_NULL_PTR;
+    const s_ptr = s orelse return DECAF448_ERR_NULL_PTR;
+
+    const sc = SecretScalar.fromBytesCanonical(s_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
+    const encoded = Element.scalarMulBaseSecret(&sc).encode();
+    out_ptr.* = .{ .bytes = encoded };
+    return DECAF448_OK;
+}
+
+// ============================================================================
+// Private / Public Keys & Additive Tweaking Exports
+// ============================================================================
+
+/// Validate that `sk` is a canonical non-zero secret key scalar in `[1, l - 1]`.
+pub unsafe export fn decaf448_seckey_validate(sk: ?*raw const Decaf448Seckey) callconv(.c) c_int {
+    const sk_ptr = sk orelse return DECAF448_ERR_NULL_PTR;
+    const parsed = keys.SecretKey.fromBytes(sk_ptr.bytes) catch return DECAF448_ERR_INVALID_KEY;
+    parsed.zeroize();
+    return DECAF448_OK;
+}
+
+/// Validate that `pk` is a canonical, non-identity Decaf448 public key.
+pub unsafe export fn decaf448_pubkey_validate(pk: ?*raw const Decaf448Pubkey) callconv(.c) c_int {
+    const pk_ptr = pk orelse return DECAF448_ERR_NULL_PTR;
+    keys.validatePublicKey(pk_ptr.bytes) catch return DECAF448_ERR_INVALID_KEY;
+    return DECAF448_OK;
+}
+
+/// Derive the canonical public key `out_pk = sk * G` from secret key `sk`.
+pub unsafe export fn decaf448_pubkey_from_seckey(
+    out_pk: ?*raw Decaf448Pubkey,
+    sk: ?*raw const Decaf448Seckey,
+) callconv(.c) c_int {
+    const out_ptr = out_pk orelse return DECAF448_ERR_NULL_PTR;
+    const sk_ptr = sk orelse return DECAF448_ERR_NULL_PTR;
+
+    const derived = keys.derivePublicKey(sk_ptr.bytes) catch return DECAF448_ERR_INVALID_KEY;
+    out_ptr.* = .{ .bytes = derived };
+    return DECAF448_OK;
+}
+
+/// Compute the additively tweaked secret key `out_sk = (sk + tweak) mod l`.
+pub unsafe export fn decaf448_seckey_tweak_add(
+    out_sk: ?*raw Decaf448Seckey,
+    sk: ?*raw const Decaf448Seckey,
+    tweak: ?*raw const Decaf448Tweak,
+) callconv(.c) c_int {
+    const out_ptr = out_sk orelse return DECAF448_ERR_NULL_PTR;
+    const sk_ptr = sk orelse return DECAF448_ERR_NULL_PTR;
+    const tweak_ptr = tweak orelse return DECAF448_ERR_NULL_PTR;
+
+    const tweaked = keys.tweakAddSecret(sk_ptr.bytes, tweak_ptr.bytes) catch |err| return switch (err) {
+        error.InvalidSecretKey => DECAF448_ERR_INVALID_KEY,
+        error.InvalidTweak => DECAF448_ERR_INVALID_TWEAK,
+    };
+    out_ptr.* = .{ .bytes = tweaked };
+    return DECAF448_OK;
+}
+
+/// Compute the additively tweaked public key `out_pk = pk + tweak * G`.
+pub unsafe export fn decaf448_pubkey_tweak_add(
+    out_pk: ?*raw Decaf448Pubkey,
+    pk: ?*raw const Decaf448Pubkey,
+    tweak: ?*raw const Decaf448Tweak,
+) callconv(.c) c_int {
+    const out_ptr = out_pk orelse return DECAF448_ERR_NULL_PTR;
+    const pk_ptr = pk orelse return DECAF448_ERR_NULL_PTR;
+    const tweak_ptr = tweak orelse return DECAF448_ERR_NULL_PTR;
+
+    const tweaked = keys.tweakAddPublic(pk_ptr.bytes, tweak_ptr.bytes) catch |err| return switch (err) {
+        error.InvalidPublicKey => DECAF448_ERR_INVALID_KEY,
+        error.InvalidTweak => DECAF448_ERR_INVALID_TWEAK,
+    };
+    out_ptr.* = .{ .bytes = tweaked };
+    return DECAF448_OK;
+}
+
+// ============================================================================
+// Constant-Time Memory Wiping Export
+// ============================================================================
+
+/// Overwrite `len` bytes starting at `ptr` with volatile zeros.
+pub unsafe export fn decaf448_zeroize(ptr: ?*raw anyopaque, len: usize) callconv(.c) void {
+    const non_null = ptr orelse return;
+    if (len == 0) return;
+    const bytes: [*]raw u8 = @ptrCast(non_null);
+    field.wipeRawBytes(bytes, len);
+}
+
+// ============================================================================
+// Unit Tests (Null Safety, In-Place Aliasing, Error Precedence, Zeroize)
+// ============================================================================
+
+const testing = std.testing;
+
+test {
+    _ = field;
+    _ = scalar_mod;
+    _ = decaf448;
+    _ = keys;
+}
+
+fn runtimeBytesFromU64(v: u64) [56]u8 {
+    return Scalar.fromU64(v | @as(u64, field.ctMask(0))).toBytes();
+}
+
+test "C ABI: null pointer rejection across all 21 exported functions" {
+    unsafe {
+        const s: Decaf448Scalar = .{ .bytes = Scalar.one.toBytes() };
+        const s_cell: struct { v: Decaf448Scalar } = .{ .v = .{ .bytes = runtimeBytesFromU64(1) } };
+        const s_mut: *raw Decaf448Scalar = @ptrCast(@constCast(&s_cell.v));
+        const s_const: *raw const Decaf448Scalar = @ptrCast(&s);
+
+        const w: Decaf448WideScalar = .{ .bytes = @splat(0) };
+        const w_const: *raw const Decaf448WideScalar = @ptrCast(&w);
+
+        const e: Decaf448Element = .{ .bytes = GENERATOR_BYTES };
+        const e_cell: struct { v: Decaf448Element } = .{ .v = .{ .bytes = runtimeBytesFromU64(0) } };
+        const e_mut: *raw Decaf448Element = @ptrCast(@constCast(&e_cell.v));
+        const e_const: *raw const Decaf448Element = @ptrCast(&e);
+
+        const sk: Decaf448Seckey = .{ .bytes = Scalar.one.toBytes() };
+        const sk_cell: struct { v: Decaf448Seckey } = .{ .v = .{ .bytes = runtimeBytesFromU64(1) } };
+        const sk_mut: *raw Decaf448Seckey = @ptrCast(@constCast(&sk_cell.v));
+        const sk_const: *raw const Decaf448Seckey = @ptrCast(&sk);
+
+        const pk: Decaf448Pubkey = .{ .bytes = GENERATOR_BYTES };
+        const pk_cell: struct { v: Decaf448Pubkey } = .{ .v = .{ .bytes = runtimeBytesFromU64(0) } };
+        const pk_mut: *raw Decaf448Pubkey = @ptrCast(@constCast(&pk_cell.v));
+        const pk_const: *raw const Decaf448Pubkey = @ptrCast(&pk);
+
+        const tw: Decaf448Tweak = .{ .bytes = Scalar.one.toBytes() };
+        const tw_const: *raw const Decaf448Tweak = @ptrCast(&tw);
+
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_validate(null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_reduce_wide(null, w_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_reduce_wide(s_mut, null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_add(null, s_const, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_add(s_mut, null, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_add(s_mut, s_const, null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_sub(null, s_const, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_mul(null, s_const, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_neg(null, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_scalar_neg(s_mut, null));
+
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_identity(null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_generator(null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_validate(null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_equal(null, e_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_equal(e_const, null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_add(null, e_const, e_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_sub(null, e_const, e_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_neg(null, e_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_scalarmul(null, e_const, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_scalarmul(e_mut, null, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_scalarmul(e_mut, e_const, null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_scalarmul_base(null, s_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_element_scalarmul_base(e_mut, null));
+
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_seckey_validate(null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_pubkey_validate(null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_pubkey_from_seckey(null, sk_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_pubkey_from_seckey(pk_mut, null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_seckey_tweak_add(null, sk_const, tw_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_seckey_tweak_add(sk_mut, null, tw_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_seckey_tweak_add(sk_mut, sk_const, null));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_pubkey_tweak_add(null, pk_const, tw_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_pubkey_tweak_add(pk_mut, null, tw_const));
+        try testing.expectEqual(DECAF448_ERR_NULL_PTR, decaf448_pubkey_tweak_add(pk_mut, pk_const, null));
+
+        // Safe no-ops on NULL or 0-length zeroize.
+        decaf448_zeroize(null, 0);
+        decaf448_zeroize(null, 56);
+        decaf448_zeroize(@ptrCast(s_mut), 0);
+    }
+}
+
+test "C ABI: in-place aliasing, arithmetic, homomorphic tweaking, and zeroize" {
+    unsafe {
+        // 1. In-place scalar aliasing (`out == a == b`): 7 + 7 = 14, 14 * 14 = 196.
+        const s_cell: struct { v: Decaf448Scalar } = .{ .v = .{ .bytes = runtimeBytesFromU64(7) } };
+        const sp: *raw Decaf448Scalar = @ptrCast(@constCast(&s_cell.v));
+        try testing.expectEqual(DECAF448_OK, decaf448_scalar_add(sp, sp, sp));
+        try testing.expectEqual(Scalar.fromU64(14).toBytes(), sp.bytes);
+        try testing.expectEqual(DECAF448_OK, decaf448_scalar_mul(sp, sp, sp));
+        try testing.expectEqual(Scalar.fromU64(196).toBytes(), sp.bytes);
+
+        // 2. In-place element aliasing (`out == a == b`, `out == point`).
+        const e_cell: struct { v: Decaf448Element } = .{ .v = .{ .bytes = runtimeBytesFromU64(0) } };
+        const ep: *raw Decaf448Element = @ptrCast(@constCast(&e_cell.v));
+        try testing.expectEqual(DECAF448_OK, decaf448_element_generator(ep));
+        try testing.expectEqual(DECAF448_OK, decaf448_element_add(ep, ep, ep));
+        const three_s: Decaf448Scalar = .{ .bytes = Scalar.fromU64(3).toBytes() };
+        try testing.expectEqual(DECAF448_OK, decaf448_element_scalarmul(ep, ep, @ptrCast(&three_s)));
+        try testing.expectEqual(Element.scalarMulBase(Scalar.fromU64(6)).encode(), ep.bytes);
+
+        const g_elem: Decaf448Element = .{ .bytes = GENERATOR_BYTES };
+        try testing.expectEqual(DECAF448_ERR_NOT_EQUAL, decaf448_element_equal(ep, @ptrCast(&g_elem)));
+        try testing.expectEqual(DECAF448_OK, decaf448_element_equal(ep, ep));
+
+        // 3. In-place secret/public key tweaking homomorphism + error codes.
+        const sk_cell: struct { v: Decaf448Seckey } = .{ .v = .{ .bytes = runtimeBytesFromU64(42) } };
+        const pk_cell: struct { v: Decaf448Pubkey } = .{ .v = .{ .bytes = runtimeBytesFromU64(0) } };
+        const skp: *raw Decaf448Seckey = @ptrCast(@constCast(&sk_cell.v));
+        const pkp: *raw Decaf448Pubkey = @ptrCast(@constCast(&pk_cell.v));
+
+        try testing.expectEqual(DECAF448_OK, decaf448_pubkey_from_seckey(pkp, skp));
+        const tw: Decaf448Tweak = .{ .bytes = Scalar.fromU64(19).toBytes() };
+        try testing.expectEqual(DECAF448_OK, decaf448_seckey_tweak_add(skp, skp, @ptrCast(&tw)));
+        try testing.expectEqual(DECAF448_OK, decaf448_pubkey_tweak_add(pkp, pkp, @ptrCast(&tw)));
+
+        const check_cell: struct { v: Decaf448Pubkey } = .{ .v = .{ .bytes = runtimeBytesFromU64(0) } };
+        const check_pkp: *raw Decaf448Pubkey = @ptrCast(@constCast(&check_cell.v));
+        try testing.expectEqual(DECAF448_OK, decaf448_pubkey_from_seckey(check_pkp, skp));
+        try testing.expectEqual(check_pkp.bytes, pkp.bytes);
+
+        // Invalid tweak (>= l) returns DECAF448_ERR_INVALID_TWEAK (-5).
+        const bad_tw: Decaf448Tweak = .{ .bytes = @splat(0xFF) };
+        try testing.expectEqual(DECAF448_ERR_INVALID_TWEAK, decaf448_seckey_tweak_add(skp, skp, @ptrCast(&bad_tw)));
+        try testing.expectEqual(DECAF448_ERR_INVALID_TWEAK, decaf448_pubkey_tweak_add(pkp, pkp, @ptrCast(&bad_tw)));
+
+        // Wipe secret key via `decaf448_zeroize`, after which `seckey_validate` rejects 0.
+        decaf448_zeroize(@ptrCast(skp), 56);
+        try testing.expectEqual(@as([56]u8, @splat(0)), skp.bytes);
+        try testing.expectEqual(DECAF448_ERR_INVALID_KEY, decaf448_seckey_validate(skp));
+    }
+}

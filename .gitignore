@@ -3,6 +3,8 @@
 zig-cache/
 .zig-cache/
 zig-out/
+gig/.gig-cache/
+gig/gig-out/
 build/
 build-*/
 docgen_tmp/

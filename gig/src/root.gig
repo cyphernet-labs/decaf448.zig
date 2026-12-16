@@ -1,0 +1,131 @@
+//! Pure-Gig public API for RFC 9496 Decaf448 prime-order group, scalar
+//! arithmetic, memory-safe affine key management, and stackful-coroutine
+//! structured concurrency (`scope`, `spawn`, `join`, `std.Io`).
+//!
+//! Designed for freestanding and hosted Gig consumers with zero C symbol exports:
+//! - **Memory safety:** Secret material (`SecretKey`, `Tweak`, `SecretScalar`)
+//!   uses Gig's affine `unique` ownership with automatic volatile zeroization on
+//!   scope exit (`deinit`), redacted formatting, region-checked borrows, and
+//!   `freeze(move ...)` deep immutability for lock-free concurrent sharing.
+//! - **Structured concurrency & stackful coroutines (instead of `async`):**
+//!   Cooperative `std.Io` operations (`Element.scalarMulIo`, `SecretKey.publicKeyIo`,
+//!   `doubleScalarMulBase`, `multiScalarMul`, `derivePublicKeysFixed`,
+//!   `tweakAddPublicBatchFixed`, `derivePublicKeysAlloc`, `tweakAddPublicBatchRegion`)
+//!   suspend on fiber stacks without `async`/`await` function coloring and run
+//!   unchanged on both `std.Io.FiberBackend` (cooperative fibers) and
+//!   `std.Io.Threaded` (parallel OS threads) with automatic cancellation & drain.
+
+const std = @import("std");
+const field = @import("field.gig");
+const scalar = @import("scalar.gig");
+const decaf448 = @import("decaf448.gig");
+const keys = @import("keys.gig");
+
+/// Structured concurrency (`scope`, `spawn`, `join`) and stackful coroutine
+/// (`std.Io`) batch & verification operations.
+pub const concurrent = @import("concurrent.gig");
+
+/// Canonical element of the Decaf448 scalar field `Z_l` (`[0, l - 1]`).
+pub const Scalar = scalar.Scalar;
+
+/// Affine, auto-zeroizing secret scalar (`unique SecretScalar`).
+pub const SecretScalar = scalar.SecretScalar;
+
+/// Opaque element of the RFC 9496 Decaf448 prime-order group of order `l`.
+pub const Element = decaf448.Element;
+
+/// Canonical 56-byte encoding of the RFC 9496 §5 generator (`2 * B`).
+pub const GENERATOR_BYTES = decaf448.GENERATOR_BYTES;
+
+/// Affine, auto-zeroizing 56-byte Decaf448 private key (`unique SecretKey` in `[1, l - 1]`).
+pub const SecretKey = keys.SecretKey;
+
+/// Validated canonical 56-byte Decaf448 public key (`P = sk * G != I`).
+pub const PublicKey = keys.PublicKey;
+
+/// Affine, auto-zeroizing 56-byte additive key tweak (`unique Tweak` in `[0, l - 1]`).
+pub const Tweak = keys.Tweak;
+
+/// Raw 56-byte key & tweak aliases (1-to-1 parity with the Zig implementation).
+pub const SecretKeyBytes = keys.SecretKeyBytes;
+pub const PublicKeyBytes = keys.PublicKeyBytes;
+pub const TweakBytes = keys.TweakBytes;
+
+/// Combined error set for key/tweak validation, derivation, and tweaking.
+pub const KeyError = keys.Error;
+
+pub const validateSecretKey = keys.validateSecretKey;
+pub const validatePublicKey = keys.validatePublicKey;
+pub const derivePublicKey = keys.derivePublicKey;
+pub const derivePublicKeyIo = keys.derivePublicKeyIo;
+pub const tweakAddSecret = keys.tweakAddSecret;
+pub const tweakAddPublic = keys.tweakAddPublic;
+pub const tweakAddPublicIo = keys.tweakAddPublicIo;
+
+// Structured-concurrency & stackful-coroutine convenience re-exports.
+pub const BatchError = concurrent.BatchError;
+pub const doubleScalarMulBase = concurrent.doubleScalarMulBase;
+pub const doubleScalarMulBaseFrozen = concurrent.doubleScalarMulBaseFrozen;
+pub const multiScalarMul = concurrent.multiScalarMul;
+pub const sumDecodedElements = concurrent.sumDecodedElements;
+pub const validatePublicKeysBatch = concurrent.validatePublicKeysBatch;
+pub const derivePublicKeysFixed = concurrent.derivePublicKeysFixed;
+pub const tweakAddPublicBatchFixed = concurrent.tweakAddPublicBatchFixed;
+pub const derivePublicKeysAlloc = concurrent.derivePublicKeysAlloc;
+pub const tweakAddPublicBatchAlloc = concurrent.tweakAddPublicBatchAlloc;
+pub const tweakAddPublicBatchRegion = concurrent.tweakAddPublicBatchRegion;
+
+test {
+    _ = field;
+    _ = scalar;
+    _ = decaf448;
+    _ = keys;
+    _ = concurrent;
+}
+
+test "root API: affine ECDH key agreement, homomorphic tweaking, and Schnorr equation via stackful Io" {
+    const testing = std.testing;
+
+    // 1. Alice and Bob derive affine `unique SecretKey` handles from wide seeds.
+    const alice_seed: [112]u8 = [1]u8{0xA1} ++ @as([111]u8, @splat(0x11));
+    const bob_seed: [112]u8 = [1]u8{0xB2} ++ @as([111]u8, @splat(0x22));
+
+    const alice_sk = try SecretKey.fromBytesWide(alice_seed);
+    const bob_sk = try SecretKey.fromBytesWide(bob_seed);
+    const alice_pk = alice_sk.publicKey();
+    const bob_pk = bob_sk.publicKey();
+
+    // Shared Diffie-Hellman point: alice_sk * bob_pk == bob_sk * alice_pk.
+    const alice_ss = alice_sk.toSecretScalar();
+    const bob_ss = bob_sk.toSecretScalar();
+    const shared_ab = bob_pk.toElement().scalarMulSecret(&alice_ss);
+    const shared_ba = alice_pk.toElement().scalarMulSecret(&bob_ss);
+    try testing.expect(shared_ab.eql(shared_ba));
+    try testing.expectEqual(shared_ab.encode(), shared_ba.encode());
+
+    // 2. Homomorphic additive child key tweaking.
+    const tweak = Tweak.fromBytesWide([1]u8{0x77} ++ @as([111]u8, @splat(0x33)));
+    const alice_child_sk = try alice_sk.tweakAdd(&tweak);
+    const alice_child_pk = try alice_pk.tweakAdd(&tweak);
+    try testing.expect(alice_child_sk.publicKey().ctEql(alice_child_pk));
+
+    // 3. Schnorr signature verification equation on a cooperative stackful FiberBackend:
+    //    Sign: R = k * G, s = k + e * x (mod l)
+    //    Verify: s * G - e * P == R  (i.e. s * G + (-e) * P == R)
+    const fb = std.Io.FiberBackend.init();
+    defer fb.deinit();
+    const io = fb.io();
+
+    const nonce_k = SecretScalar.fromScalar(Scalar.fromU64(0x1234_5678_9ABC_DEF0));
+    const r_point = try Element.scalarMulBaseSecretIo(&nonce_k, io);
+    const challenge_e = Scalar.fromU64(0x0FED_CBA9_8765_4321);
+    const e_secret = SecretScalar.fromScalar(challenge_e);
+    const ex = e_secret.mul(&alice_ss);
+    const sig_s = nonce_k.add(&ex).asScalar();
+
+    // Verify equation `sig_s * G + (-challenge_e) * alice_pk == R` via `Io`:
+    const lhs = try Element.scalarMulBaseIo(sig_s, io);
+    const rhs_term = try alice_pk.toElement().scalarMulIo(challenge_e.neg(), io);
+    try testing.expect(lhs.add(rhs_term).eql(r_point));
+    try testing.expectEqual(r_point.encode(), lhs.add(rhs_term).encode());
+}

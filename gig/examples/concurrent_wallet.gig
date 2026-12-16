@@ -1,0 +1,124 @@
+//! Example downstream Gig client demonstrating Decaf448 with:
+//!   1. Compile-time affine secret ownership (`unique SecretKey`, `unique Tweak`,
+//!      automatic volatile zeroization on `deinit`, `freeze(move ...)` sharing).
+//!   2. Lexical `region` memory management (`std.lang.Region`) with compile-time
+//!      escape prevention.
+//!   3. Structured concurrency (`scope(io)`, `spawn`, `join`) and stackful
+//!      coroutines (`std.Io.FiberBackend` / `std.Io.Threaded`) without `async`
+//!      function coloring.
+//!
+//! Build for Linux x86_64 (runs both cooperative fibers and parallel OS threads):
+//!   gig build-exe -target x86_64-linux \
+//!     --dep decaf448 \
+//!     -Mroot=gig/examples/concurrent_wallet.gig \
+//!     -Mdecaf448=gig/src/root.gig
+
+const builtin = @import("builtin");
+const std = @import("std");
+const decaf448 = @import("decaf448");
+const Scalar = decaf448.Scalar;
+const SecretScalar = decaf448.SecretScalar;
+const Element = decaf448.Element;
+const SecretKey = decaf448.SecretKey;
+const PublicKey = decaf448.PublicKey;
+const Tweak = decaf448.Tweak;
+
+/// Ordinary synchronous-looking helper that suspends cooperatively on its
+/// fiber stack via `io` — no `async` keyword or colored return type.
+fn verifyChildDerivation(
+    io: std.Io,
+    master_sk: frozen SecretKey,
+    master_pk: PublicKey,
+    child_index: u64,
+) !PublicKey {
+    const tweak = Tweak.fromScalar(Scalar.fromU64(child_index));
+    const child_sk = try (&master_sk).tweakAdd(&tweak);
+    const child_pk_from_pub = try master_pk.tweakAddIo(&tweak, io);
+    const child_pk_from_sec = try child_sk.publicKeyIo(io);
+    std.debug.assert(child_pk_from_sec.ctEql(child_pk_from_pub));
+    // `child_sk` and `tweak` are automatically wiped via volatile stores here.
+    return child_pk_from_pub;
+}
+
+fn runConcurrentSession(io: std.Io) !void {
+    // 1. Derive an affine `unique SecretKey` from 112 uniform bytes (RFC 9496 §5.4),
+    //    then freeze it (`frozen SecretKey`) to share read-only across child fibers.
+    const master_seed: [112]u8 = [1]u8{0x42} ++ @as([111]u8, @splat(0xA5));
+    const raw_master = try SecretKey.fromBytesWide(master_seed);
+    const master_pk = raw_master.publicKey();
+    const master_sk: frozen SecretKey = freeze(move raw_master);
+
+    // 2. Spawn 4 concurrent stackful coroutines (or OS threads when `io` is `Threaded`)
+    //    inside a structured `scope(io)` — borrowed state cannot outlive the scope.
+    const children: [4]PublicKey = blk: {
+        scope(io) {
+            const c0 = spawn verifyChildDerivation(io, master_sk, master_pk, 1);
+            const c1 = spawn verifyChildDerivation(io, master_sk, master_pk, 2);
+            const c2 = spawn verifyChildDerivation(io, master_sk, master_pk, 3);
+            const c3 = spawn verifyChildDerivation(io, master_sk, master_pk, 4);
+            break :blk .{
+                try join c0,
+                try join c1,
+                try join c2,
+                try join c3,
+            };
+        }
+    };
+
+    // 3. Concurrent Schnorr verification equation `s * G + (-e) * P == R`
+    //    using `decaf448.doubleScalarMulBase` over `scope(io)`.
+    const nonce = SecretScalar.fromScalar(Scalar.fromU64(0xCAFE_BABE_1234_5678));
+    const r_point = try Element.scalarMulBaseSecretIo(&nonce, io);
+    const challenge = Scalar.fromU64(0x0102_0304_0506_0708);
+    const challenge_sec = SecretScalar.fromScalar(challenge);
+    const master_sec = (&master_sk).toSecretScalar();
+    const ex = challenge_sec.mul(&master_sec);
+    const response_s = nonce.add(&ex).asScalar();
+
+    const verified_r = try decaf448.doubleScalarMulBase(
+        io,
+        response_s,
+        master_pk.toElement(),
+        challenge.neg(),
+    );
+    std.debug.assert(verified_r.eql(r_point));
+
+    // 4. Multi-scalar multiplication across all 4 derived child public keys.
+    const elems = [4]Element{
+        children[0].toElement(),
+        children[1].toElement(),
+        children[2].toElement(),
+        children[3].toElement(),
+    };
+    const weights = [4]Scalar{
+        Scalar.fromU64(10),
+        Scalar.fromU64(20),
+        Scalar.fromU64(30),
+        Scalar.fromU64(40),
+    };
+    const agg = try decaf448.multiScalarMul(io, &elems, &weights);
+    std.debug.assert(!agg.isIdentity());
+}
+
+pub fn main() !void {
+    _ = &runConcurrentSession;
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        // Run the exact same uncolored protocol code on cooperative stackful fibers...
+        const fb = std.Io.FiberBackend.init();
+        defer fb.deinit();
+        try runConcurrentSession(fb.io());
+
+        // ...and in parallel across OS threads!
+        const th = std.Io.Threaded.init();
+        defer th.deinit();
+        try runConcurrentSession(th.io());
+    } else {
+        // Portable cooperative single-fiber verification on C11 / non-Linux hosts:
+        const fb = std.Io.FiberBackend.init();
+        defer fb.deinit();
+        const sk = try SecretKey.fromScalar(Scalar.fromU64(42));
+        const pk = try sk.publicKeyIo(fb.io());
+        std.debug.assert(pk.ctEql(sk.publicKey()));
+    }
+    std.debug.writeStdout("decaf448-gig-concurrent-wallet-ok\n");
+}

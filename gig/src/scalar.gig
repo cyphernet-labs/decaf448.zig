@@ -1,0 +1,1031 @@
+//! Constant-time scalar arithmetic modulo the Decaf448 prime group order `l`
+//! (RFC 9496 Section 5 and Section 5.4) written in pure zero-`var` Gig, with
+//! affine memory-safe `SecretScalar` (`unique SecretScalar`) ownership.
+//!
+//! Group order (RFC 9496 §5):
+//!   l = 2^446 - c
+//!   c = 13818066809895115352007386748515426880336692474882178609894547503885
+//!     = 0x8335dc163bb124b65129c96fde933d8d723a70aadc873d6d54a7bb0d
+//! Note that `2^223 < c < 2^224` (exact width 224 bits = 7 `u32` limbs).
+//!
+//! Design & memory-safety invariants:
+//! - Pure freestanding Gig: zero `var`, zero `&mut`, no libc, no heap allocator,
+//!   no `u128` anywhere (only `u32 * u32 -> u64` wide multiplies), zero
+//!   division/modulo instructions, and zero secret-dependent branches or tables.
+//! - Every `Scalar` stores 14 little-endian radix-2^32 limbs strictly reduced
+//!   to `[0, l - 1]`, and works identically at `comptime` and runtime.
+//! - `SecretScalar` wraps `Scalar` as an affine `unique SecretScalar` whose
+//!   automatic scope-exit destructor (`deinit`) wipes all 14 limbs via volatile
+//!   stores on every normal, `break`, and `try` error-unwind exit path, and
+//!   redacts its contents in `std.fmt` formatting.
+
+const std = @import("std");
+const field = @import("field.gig");
+const ctMask = field.ctMask;
+
+/// Decaf448 prime group order `l = 2^446 - c` in 14 little-endian `u32` limbs
+/// (RFC 9496 §5).
+pub const l_limbs: [14]u32 = .{
+    0xab5844f3, 0x2378c292, 0x8dc58f55, 0x216cc272,
+    0xaed63690, 0xc44edb49, 0x7cca23e9, 0xffffffff,
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+    0xffffffff, 0x3fffffff,
+};
+
+/// Solinas reduction constant `c = 2^446 - l` in 7 little-endian `u32` limbs
+/// (`2^223 < c < 2^224`, 224 bits).
+pub const c_limbs: [7]u32 = .{
+    0x54a7bb0d, 0xdc873d6d, 0x723a70aa, 0xde933d8d,
+    0x5129c96f, 0x3bb124b6, 0x8335dc16,
+};
+
+/// Canonical element of the scalar field `Z_l` (`[0, l - 1]`) for Decaf448
+/// (RFC 9496 §5). Stored as 14 little-endian radix-2^32 limbs.
+pub const Scalar = struct {
+    pub const LEN: usize = 56;
+    pub const WIDE_LEN: usize = 112;
+
+    limbs: [14]u32,
+
+    /// Additive identity `0 mod l`.
+    pub const zero: Scalar = .{ .limbs = @splat(0) };
+
+    /// Multiplicative identity `1 mod l`.
+    pub const one: Scalar = .{ .limbs = .{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+
+    /// Constructs a canonical scalar from any 64-bit unsigned integer (`< 2^64 < l`).
+    pub fn fromU64(v: u64) Scalar {
+        return .{
+            .limbs = .{
+                @truncate(v),
+                @truncate(v >> 32),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            },
+        };
+    }
+
+    /// Decodes a canonical 56-byte little-endian scalar strictly in `[0, l - 1]`.
+    /// Returns `error.InvalidScalar` if the integer value is `>= l`.
+    pub fn fromBytesCanonical(bytes: [56]u8) error{InvalidScalar}!Scalar {
+        const limbs = readLimbs14(&bytes);
+        const diff = subRaw(limbs, l_limbs);
+        // Strictly canonical iff limbs < l, i.e., `limbs - l` underflows (borrow == 1).
+        if (ctMask(diff.borrow) == 0) {
+            return error.InvalidScalar;
+        }
+        return .{ .limbs = limbs };
+    }
+
+    /// Reduces a 112-byte (896-bit) little-endian unsigned integer modulo `l`
+    /// in constant time (RFC 9496 §5.4 wide scalar reduction width, statistical
+    /// bias `< 2^-448` for uniform inputs).
+    pub fn fromBytesWide(bytes: [112]u8) Scalar {
+        return reduce28Limbs(readLimbs28(&bytes));
+    }
+
+    /// Encodes this canonical scalar as 56 little-endian bytes.
+    pub fn toBytes(self: Scalar) [56]u8 {
+        return writeU32Le(self.limbs[0]) ++
+            writeU32Le(self.limbs[1]) ++
+            writeU32Le(self.limbs[2]) ++
+            writeU32Le(self.limbs[3]) ++
+            writeU32Le(self.limbs[4]) ++
+            writeU32Le(self.limbs[5]) ++
+            writeU32Le(self.limbs[6]) ++
+            writeU32Le(self.limbs[7]) ++
+            writeU32Le(self.limbs[8]) ++
+            writeU32Le(self.limbs[9]) ++
+            writeU32Le(self.limbs[10]) ++
+            writeU32Le(self.limbs[11]) ++
+            writeU32Le(self.limbs[12]) ++
+            writeU32Le(self.limbs[13]);
+    }
+
+    /// Returns `(self + other) mod l` in constant time.
+    ///
+    /// Since `self, other <= l - 1`, `self + other <= 2*l - 2 < 2^447 < 2^448`,
+    /// so no carry escapes limb 13 and one conditional subtraction of `l` suffices.
+    pub fn add(self: Scalar, other: Scalar) Scalar {
+        const sum = addRaw(self.limbs, other.limbs);
+        return .{ .limbs = condSubL(sum.limbs) };
+    }
+
+    /// Returns `(self - other) mod l` in constant time.
+    pub fn sub(self: Scalar, other: Scalar) Scalar {
+        const diff = subRaw(self.limbs, other.limbs);
+        const m = ctMask(diff.borrow);
+        const masked_l: [14]u32 = .{
+            l_limbs[0] & m,  l_limbs[1] & m,  l_limbs[2] & m,  l_limbs[3] & m,
+            l_limbs[4] & m,  l_limbs[5] & m,  l_limbs[6] & m,  l_limbs[7] & m,
+            l_limbs[8] & m,  l_limbs[9] & m,  l_limbs[10] & m, l_limbs[11] & m,
+            l_limbs[12] & m, l_limbs[13] & m,
+        };
+        return .{ .limbs = addRaw(diff.limbs, masked_l).limbs };
+    }
+
+    /// Returns `(-self) mod l` in constant time (`neg(0) == 0`).
+    pub fn neg(self: Scalar) Scalar {
+        return zero.sub(self);
+    }
+
+    /// Returns `(self * other) mod l` in constant time using 14x14 schoolbook
+    /// `u32 * u32 -> u64` widens followed by 3-round Solinas folding `reduce28Limbs`.
+    pub fn mul(self: Scalar, other: Scalar) Scalar {
+        const z: [14]u32 = @splat(0);
+        const r0 = mulRow14(z, self.limbs[0], other.limbs);
+        const r1 = mulRow14(r0.next, self.limbs[1], other.limbs);
+        const r2 = mulRow14(r1.next, self.limbs[2], other.limbs);
+        const r3 = mulRow14(r2.next, self.limbs[3], other.limbs);
+        const r4 = mulRow14(r3.next, self.limbs[4], other.limbs);
+        const r5 = mulRow14(r4.next, self.limbs[5], other.limbs);
+        const r6 = mulRow14(r5.next, self.limbs[6], other.limbs);
+        const r7 = mulRow14(r6.next, self.limbs[7], other.limbs);
+        const r8 = mulRow14(r7.next, self.limbs[8], other.limbs);
+        const r9 = mulRow14(r8.next, self.limbs[9], other.limbs);
+        const r10 = mulRow14(r9.next, self.limbs[10], other.limbs);
+        const r11 = mulRow14(r10.next, self.limbs[11], other.limbs);
+        const r12 = mulRow14(r11.next, self.limbs[12], other.limbs);
+        const r13 = mulRow14(r12.next, self.limbs[13], other.limbs);
+
+        const prod: [28]u32 = .{
+            r0.lo,        r1.lo,        r2.lo,        r3.lo,
+            r4.lo,        r5.lo,        r6.lo,        r7.lo,
+            r8.lo,        r9.lo,        r10.lo,       r11.lo,
+            r12.lo,       r13.lo,       r13.next[0],  r13.next[1],
+            r13.next[2],  r13.next[3],  r13.next[4],  r13.next[5],
+            r13.next[6],  r13.next[7],  r13.next[8],  r13.next[9],
+            r13.next[10], r13.next[11], r13.next[12], r13.next[13],
+        };
+        return reduce28Limbs(prod);
+    }
+
+    /// Returns `true` iff `self == 0` via constant-time OR-reduction over all 14 limbs.
+    pub fn isZero(self: Scalar) bool {
+        const acc: u32 = self.limbs[0] | self.limbs[1] | self.limbs[2] | self.limbs[3] |
+            self.limbs[4] | self.limbs[5] | self.limbs[6] | self.limbs[7] |
+            self.limbs[8] | self.limbs[9] | self.limbs[10] | self.limbs[11] |
+            self.limbs[12] | self.limbs[13];
+        const eq_zero: u1 = @truncate(((acc | (0 -% acc)) >> 31) ^ 1);
+        return @as(u1, @truncate(ctMask(eq_zero))) != 0;
+    }
+
+    /// Returns `true` iff `self == other` via constant-time XOR-OR-reduction over all 14 limbs.
+    pub fn ctEql(self: Scalar, other: Scalar) bool {
+        const diff: u32 = (self.limbs[0] ^ other.limbs[0]) |
+            (self.limbs[1] ^ other.limbs[1]) |
+            (self.limbs[2] ^ other.limbs[2]) |
+            (self.limbs[3] ^ other.limbs[3]) |
+            (self.limbs[4] ^ other.limbs[4]) |
+            (self.limbs[5] ^ other.limbs[5]) |
+            (self.limbs[6] ^ other.limbs[6]) |
+            (self.limbs[7] ^ other.limbs[7]) |
+            (self.limbs[8] ^ other.limbs[8]) |
+            (self.limbs[9] ^ other.limbs[9]) |
+            (self.limbs[10] ^ other.limbs[10]) |
+            (self.limbs[11] ^ other.limbs[11]) |
+            (self.limbs[12] ^ other.limbs[12]) |
+            (self.limbs[13] ^ other.limbs[13]);
+        const eq: u1 = @truncate(((diff | (0 -% diff)) >> 31) ^ 1);
+        return @as(u1, @truncate(ctMask(eq))) != 0;
+    }
+
+    /// Extracts bit `index` (`0` = LSB, `447` = MSB) of this canonical scalar
+    /// in constant time with respect to `self` (`index` must be `< 448`).
+    pub fn bit(self: Scalar, index: u9) u1 {
+        std.debug.assert(index < 448);
+        const limb_idx: usize = @intCast(index >> 5);
+        const bit_idx: u5 = @truncate(index);
+        return @truncate(self.limbs[limb_idx] >> bit_idx);
+    }
+};
+
+/// Affine, exclusively-owned secret scalar (`unique SecretScalar`) whose
+/// destructor (`deinit`) automatically zeroes all 14 limbs via volatile writes
+/// on scope exit (normal return, `break`, and `try` error propagation).
+///
+/// Using `unique SecretScalar` statically prevents accidental duplication and
+/// use-after-move at compile time, while `freeze(move s)` seals a secret scalar
+/// into a `frozen SecretScalar` safe to share read-only across concurrent tasks.
+pub const SecretScalar = struct {
+    inner: Scalar,
+
+    /// Automatically wipes all 56 limb bytes via volatile writes when dropped.
+    ///
+    /// SAFETY: `&self.inner.limbs` points to the retiring `[14]u32` storage of
+    /// this exclusively owned `SecretScalar`.
+    pub fn deinit(self: unique SecretScalar) void {
+        if (@inComptime()) return;
+        unsafe {
+            const ptr: [*]raw u8 = @ptrCast(@constCast(&self.inner.limbs));
+            field.wipeRawBytes(ptr, 56);
+        }
+    }
+
+    /// Constructs a `unique SecretScalar` holding `0 mod l`.
+    pub fn zero() unique SecretScalar {
+        return .{ .inner = Scalar.zero };
+    }
+
+    /// Constructs a `unique SecretScalar` holding `1 mod l`.
+    pub fn one() unique SecretScalar {
+        return .{ .inner = Scalar.one };
+    }
+
+    /// Wraps a canonical `Scalar` in an affine `unique SecretScalar`.
+    pub fn fromScalar(s: Scalar) unique SecretScalar {
+        return .{ .inner = s };
+    }
+
+    /// Parses 56 canonical little-endian bytes strictly in `[0, l - 1]` into an
+    /// affine `unique SecretScalar`.
+    pub fn fromBytesCanonical(bytes: [56]u8) error{InvalidScalar}!unique SecretScalar {
+        const parsed = try Scalar.fromBytesCanonical(bytes);
+        return .{ .inner = parsed };
+    }
+
+    /// Reduces 112 uniform bytes modulo `l` (RFC 9496 §5.4) into an affine
+    /// `unique SecretScalar`.
+    pub fn fromBytesWide(bytes: [112]u8) unique SecretScalar {
+        return .{ .inner = Scalar.fromBytesWide(bytes) };
+    }
+
+    /// Reads the underlying canonical `Scalar` value from a shared borrow.
+    pub fn asScalar(self: &SecretScalar) Scalar {
+        return self.inner;
+    }
+
+    /// Serializes this secret scalar into 56 little-endian bytes.
+    pub fn toBytes(self: &SecretScalar) [56]u8 {
+        return self.inner.toBytes();
+    }
+
+    /// Computes `(self + other) mod l` as a new `unique SecretScalar`.
+    pub fn add(self: &SecretScalar, other: &SecretScalar) unique SecretScalar {
+        return .{ .inner = self.inner.add(other.inner) };
+    }
+
+    /// Computes `(self - other) mod l` as a new `unique SecretScalar`.
+    pub fn sub(self: &SecretScalar, other: &SecretScalar) unique SecretScalar {
+        return .{ .inner = self.inner.sub(other.inner) };
+    }
+
+    /// Computes `(self * other) mod l` as a new `unique SecretScalar`.
+    pub fn mul(self: &SecretScalar, other: &SecretScalar) unique SecretScalar {
+        return .{ .inner = self.inner.mul(other.inner) };
+    }
+
+    /// Computes `(-self) mod l` as a new `unique SecretScalar`.
+    pub fn neg(self: &SecretScalar) unique SecretScalar {
+        return .{ .inner = self.inner.neg() };
+    }
+
+    /// Constant-time check whether `self == 0`.
+    pub fn isZero(self: &SecretScalar) bool {
+        return self.inner.isZero();
+    }
+
+    /// Constant-time equality check between two secret scalars.
+    pub fn ctEql(self: &SecretScalar, other: &SecretScalar) bool {
+        return self.inner.ctEql(other.inner);
+    }
+
+    /// Extracts bit `index` (`< 448`) in constant time with respect to `self`.
+    pub fn bit(self: &SecretScalar, index: u9) u1 {
+        return self.inner.bit(index);
+    }
+
+    /// Consumes and immediately zeroes `self` before the enclosing scope ends.
+    pub fn zeroize(self: unique SecretScalar) void {
+        _ = self;
+    }
+
+    /// Zero-size marker returned by `redacted()` for `std.fmt` (`{f}`) without
+    /// copying or exposing secret scalar limbs.
+    pub const Redacted = struct {
+        pub fn format(self: Redacted, writer: &std.Io.Writer) std.Io.Writer.Error!void {
+            _ = self;
+            try writer.writeAll("SecretScalar([REDACTED])");
+        }
+    };
+
+    /// Returns a copyable `Redacted` marker suitable for `std.fmt` (`{f}`).
+    pub fn redacted(self: &SecretScalar) Redacted {
+        _ = self;
+        return .{};
+    }
+
+    /// Redacts secret scalar material when writing directly to a `Writer`.
+    pub fn format(self: &SecretScalar, writer: &std.Io.Writer) std.Io.Writer.Error!void {
+        _ = self;
+        try writer.writeAll("SecretScalar([REDACTED])");
+    }
+};
+
+// ============================================================================
+// Pure Zero-`var` Limb Serialization & Solinas Reduction Helpers
+// ============================================================================
+
+fn readU32Le(bytes: []u8, offset: usize) u32 {
+    return @as(u32, bytes[offset]) |
+        (@as(u32, bytes[offset + 1]) << 8) |
+        (@as(u32, bytes[offset + 2]) << 16) |
+        (@as(u32, bytes[offset + 3]) << 24);
+}
+
+fn writeU32Le(v: u32) [4]u8 {
+    return .{
+        @truncate(v),
+        @truncate(v >> 8),
+        @truncate(v >> 16),
+        @truncate(v >> 24),
+    };
+}
+
+fn readLimbs14(bytes: &[56]u8) [14]u32 {
+    return .{
+        readU32Le(bytes, 0),  readU32Le(bytes, 4),  readU32Le(bytes, 8),  readU32Le(bytes, 12),
+        readU32Le(bytes, 16), readU32Le(bytes, 20), readU32Le(bytes, 24), readU32Le(bytes, 28),
+        readU32Le(bytes, 32), readU32Le(bytes, 36), readU32Le(bytes, 40), readU32Le(bytes, 44),
+        readU32Le(bytes, 48), readU32Le(bytes, 52),
+    };
+}
+
+fn readLimbs28(bytes: &[112]u8) [28]u32 {
+    return .{
+        readU32Le(bytes, 0),  readU32Le(bytes, 4),   readU32Le(bytes, 8),   readU32Le(bytes, 12),
+        readU32Le(bytes, 16), readU32Le(bytes, 20),  readU32Le(bytes, 24),  readU32Le(bytes, 28),
+        readU32Le(bytes, 32), readU32Le(bytes, 36),  readU32Le(bytes, 40),  readU32Le(bytes, 44),
+        readU32Le(bytes, 48), readU32Le(bytes, 52),  readU32Le(bytes, 56),  readU32Le(bytes, 60),
+        readU32Le(bytes, 64), readU32Le(bytes, 68),  readU32Le(bytes, 72),  readU32Le(bytes, 76),
+        readU32Le(bytes, 80), readU32Le(bytes, 84),  readU32Le(bytes, 88),  readU32Le(bytes, 92),
+        readU32Le(bytes, 96), readU32Le(bytes, 100), readU32Le(bytes, 104), readU32Le(bytes, 108),
+    };
+}
+
+const AdcStep = struct { sum: u32, cout: u1 };
+const SbbStep = struct { diff: u32, bout: u1 };
+
+inline fn adc(a: u32, b: u32, cin: u1) AdcStep {
+    const s1 = @addWithOverflow(a, b);
+    const s2 = @addWithOverflow(s1[0], cin);
+    return .{ .sum = s2[0], .cout = s1[1] | s2[1] };
+}
+
+inline fn sbb(a: u32, b: u32, bin: u1) SbbStep {
+    const d1 = @subWithOverflow(a, b);
+    const d2 = @subWithOverflow(d1[0], bin);
+    return .{ .diff = d2[0], .bout = d1[1] | d2[1] };
+}
+
+const Add14Result = struct { limbs: [14]u32, carry: u1 };
+const Sub14Result = struct { limbs: [14]u32, borrow: u1 };
+
+/// Branchless 14-limb unsigned addition returning `(a + b mod 2^448, carry)`.
+fn addRaw(a: [14]u32, b: [14]u32) Add14Result {
+    const s0 = adc(a[0], b[0], 0);
+    const s1 = adc(a[1], b[1], s0.cout);
+    const s2 = adc(a[2], b[2], s1.cout);
+    const s3 = adc(a[3], b[3], s2.cout);
+    const s4 = adc(a[4], b[4], s3.cout);
+    const s5 = adc(a[5], b[5], s4.cout);
+    const s6 = adc(a[6], b[6], s5.cout);
+    const s7 = adc(a[7], b[7], s6.cout);
+    const s8 = adc(a[8], b[8], s7.cout);
+    const s9 = adc(a[9], b[9], s8.cout);
+    const s10 = adc(a[10], b[10], s9.cout);
+    const s11 = adc(a[11], b[11], s10.cout);
+    const s12 = adc(a[12], b[12], s11.cout);
+    const s13 = adc(a[13], b[13], s12.cout);
+    return .{
+        .limbs = .{
+            s0.sum, s1.sum, s2.sum, s3.sum,  s4.sum,  s5.sum,  s6.sum,
+            s7.sum, s8.sum, s9.sum, s10.sum, s11.sum, s12.sum, s13.sum,
+        },
+        .carry = s13.cout,
+    };
+}
+
+/// Branchless 14-limb unsigned subtraction returning `(a - b mod 2^448, borrow)`.
+fn subRaw(a: [14]u32, b: [14]u32) Sub14Result {
+    const d0 = sbb(a[0], b[0], 0);
+    const d1 = sbb(a[1], b[1], d0.bout);
+    const d2 = sbb(a[2], b[2], d1.bout);
+    const d3 = sbb(a[3], b[3], d2.bout);
+    const d4 = sbb(a[4], b[4], d3.bout);
+    const d5 = sbb(a[5], b[5], d4.bout);
+    const d6 = sbb(a[6], b[6], d5.bout);
+    const d7 = sbb(a[7], b[7], d6.bout);
+    const d8 = sbb(a[8], b[8], d7.bout);
+    const d9 = sbb(a[9], b[9], d8.bout);
+    const d10 = sbb(a[10], b[10], d9.bout);
+    const d11 = sbb(a[11], b[11], d10.bout);
+    const d12 = sbb(a[12], b[12], d11.bout);
+    const d13 = sbb(a[13], b[13], d12.bout);
+    return .{
+        .limbs = .{
+            d0.diff, d1.diff, d2.diff, d3.diff,  d4.diff,  d5.diff,  d6.diff,
+            d7.diff, d8.diff, d9.diff, d10.diff, d11.diff, d12.diff, d13.diff,
+        },
+        .borrow = d13.bout,
+    };
+}
+
+/// Constant-time conditional subtraction of `l`: returns `x - l` if `x >= l`, else `x`.
+fn condSubL(x: [14]u32) [14]u32 {
+    const diff = subRaw(x, l_limbs);
+    // borrow == 1 iff x < l (keep x); borrow == 0 iff x >= l (select diff).
+    const keep_x = ctMask(diff.borrow);
+    return .{
+        diff.limbs[0] ^ (keep_x & (x[0] ^ diff.limbs[0])),
+        diff.limbs[1] ^ (keep_x & (x[1] ^ diff.limbs[1])),
+        diff.limbs[2] ^ (keep_x & (x[2] ^ diff.limbs[2])),
+        diff.limbs[3] ^ (keep_x & (x[3] ^ diff.limbs[3])),
+        diff.limbs[4] ^ (keep_x & (x[4] ^ diff.limbs[4])),
+        diff.limbs[5] ^ (keep_x & (x[5] ^ diff.limbs[5])),
+        diff.limbs[6] ^ (keep_x & (x[6] ^ diff.limbs[6])),
+        diff.limbs[7] ^ (keep_x & (x[7] ^ diff.limbs[7])),
+        diff.limbs[8] ^ (keep_x & (x[8] ^ diff.limbs[8])),
+        diff.limbs[9] ^ (keep_x & (x[9] ^ diff.limbs[9])),
+        diff.limbs[10] ^ (keep_x & (x[10] ^ diff.limbs[10])),
+        diff.limbs[11] ^ (keep_x & (x[11] ^ diff.limbs[11])),
+        diff.limbs[12] ^ (keep_x & (x[12] ^ diff.limbs[12])),
+        diff.limbs[13] ^ (keep_x & (x[13] ^ diff.limbs[13])),
+    };
+}
+
+const MulStep = struct { lo: u32, carry: u64 };
+
+/// Computes `a * b + acc + carry` in `u64` (`<= (2^32-1)^2 + 2*(2^32-1) = 2^64 - 1`).
+inline fn mac32(a: u64, b: u32, acc: u32, carry: u64) MulStep {
+    const t: u64 = a *% @as(u64, b) +% @as(u64, acc) +% carry;
+    return .{ .lo = @truncate(t), .carry = t >> 32 };
+}
+
+const Row14 = struct { lo: u32, next: [14]u32 };
+
+/// One systolic row of 14x14 schoolbook multiplication: adds `a_i * b` into `win`,
+/// retiring the lowest limb `lo` and shifting the 14-limb window upward.
+fn mulRow14(win: [14]u32, a_i: u32, b: [14]u32) Row14 {
+    const a: u64 = a_i;
+    const m0 = mac32(a, b[0], win[0], 0);
+    const m1 = mac32(a, b[1], win[1], m0.carry);
+    const m2 = mac32(a, b[2], win[2], m1.carry);
+    const m3 = mac32(a, b[3], win[3], m2.carry);
+    const m4 = mac32(a, b[4], win[4], m3.carry);
+    const m5 = mac32(a, b[5], win[5], m4.carry);
+    const m6 = mac32(a, b[6], win[6], m5.carry);
+    const m7 = mac32(a, b[7], win[7], m6.carry);
+    const m8 = mac32(a, b[8], win[8], m7.carry);
+    const m9 = mac32(a, b[9], win[9], m8.carry);
+    const m10 = mac32(a, b[10], win[10], m9.carry);
+    const m11 = mac32(a, b[11], win[11], m10.carry);
+    const m12 = mac32(a, b[12], win[12], m11.carry);
+    const m13 = mac32(a, b[13], win[13], m12.carry);
+    return .{
+        .lo = m0.lo,
+        .next = .{
+            m1.lo, m2.lo, m3.lo,  m4.lo,  m5.lo,  m6.lo,  m7.lo,
+            m8.lo, m9.lo, m10.lo, m11.lo, m12.lo, m13.lo, @truncate(m13.carry),
+        },
+    };
+}
+
+const Row7 = struct { lo: u32, next: [7]u32 };
+
+/// One systolic row of `hi * c_limbs`: adds `h_i * c_limbs[0..7]` into `win`.
+fn mulRowC(win: [7]u32, h_i: u32) Row7 {
+    const h: u64 = h_i;
+    const m0 = mac32(h, c_limbs[0], win[0], 0);
+    const m1 = mac32(h, c_limbs[1], win[1], m0.carry);
+    const m2 = mac32(h, c_limbs[2], win[2], m1.carry);
+    const m3 = mac32(h, c_limbs[3], win[3], m2.carry);
+    const m4 = mac32(h, c_limbs[4], win[4], m3.carry);
+    const m5 = mac32(h, c_limbs[5], win[5], m4.carry);
+    const m6 = mac32(h, c_limbs[6], win[6], m5.carry);
+    return .{
+        .lo = m0.lo,
+        .next = .{ m1.lo, m2.lo, m3.lo, m4.lo, m5.lo, m6.lo, @truncate(m6.carry) },
+    };
+}
+
+fn mulC15(hi: [15]u32) [22]u32 {
+    const z: [7]u32 = @splat(0);
+    const r0 = mulRowC(z, hi[0]);
+    const r1 = mulRowC(r0.next, hi[1]);
+    const r2 = mulRowC(r1.next, hi[2]);
+    const r3 = mulRowC(r2.next, hi[3]);
+    const r4 = mulRowC(r3.next, hi[4]);
+    const r5 = mulRowC(r4.next, hi[5]);
+    const r6 = mulRowC(r5.next, hi[6]);
+    const r7 = mulRowC(r6.next, hi[7]);
+    const r8 = mulRowC(r7.next, hi[8]);
+    const r9 = mulRowC(r8.next, hi[9]);
+    const r10 = mulRowC(r9.next, hi[10]);
+    const r11 = mulRowC(r10.next, hi[11]);
+    const r12 = mulRowC(r11.next, hi[12]);
+    const r13 = mulRowC(r12.next, hi[13]);
+    const r14 = mulRowC(r13.next, hi[14]);
+    return .{
+        r0.lo,       r1.lo,       r2.lo,       r3.lo,       r4.lo,
+        r5.lo,       r6.lo,       r7.lo,       r8.lo,       r9.lo,
+        r10.lo,      r11.lo,      r12.lo,      r13.lo,      r14.lo,
+        r14.next[0], r14.next[1], r14.next[2], r14.next[3], r14.next[4],
+        r14.next[5], r14.next[6],
+    };
+}
+
+fn mulC8(hi: [8]u32) [15]u32 {
+    const z: [7]u32 = @splat(0);
+    const r0 = mulRowC(z, hi[0]);
+    const r1 = mulRowC(r0.next, hi[1]);
+    const r2 = mulRowC(r1.next, hi[2]);
+    const r3 = mulRowC(r2.next, hi[3]);
+    const r4 = mulRowC(r3.next, hi[4]);
+    const r5 = mulRowC(r4.next, hi[5]);
+    const r6 = mulRowC(r5.next, hi[6]);
+    const r7 = mulRowC(r6.next, hi[7]);
+    return .{
+        r0.lo,      r1.lo,      r2.lo,      r3.lo,      r4.lo,
+        r5.lo,      r6.lo,      r7.lo,      r7.next[0], r7.next[1],
+        r7.next[2], r7.next[3], r7.next[4], r7.next[5], r7.next[6],
+    };
+}
+
+/// Adds the low 446 bits of `src` into 22-limb `dst`, propagating carry through limb 21.
+fn addLow446_22(dst: [22]u32, src: [14]u32) [22]u32 {
+    const masked_src: [14]u32 = .{
+        src[0], src[1], src[2], src[3],  src[4],  src[5],  src[6],
+        src[7], src[8], src[9], src[10], src[11], src[12], src[13] & 0x3FFF_FFFF,
+    };
+    const low = addRaw(dst[0..14].*, masked_src);
+    const s14 = adc(dst[14], 0, low.carry);
+    const s15 = adc(dst[15], 0, s14.cout);
+    const s16 = adc(dst[16], 0, s15.cout);
+    const s17 = adc(dst[17], 0, s16.cout);
+    const s18 = adc(dst[18], 0, s17.cout);
+    const s19 = adc(dst[19], 0, s18.cout);
+    const s20 = adc(dst[20], 0, s19.cout);
+    const s21 = adc(dst[21], 0, s20.cout);
+    return low.limbs ++ [8]u32{
+        s14.sum, s15.sum, s16.sum, s17.sum,
+        s18.sum, s19.sum, s20.sum, s21.sum,
+    };
+}
+
+/// Adds the low 446 bits of `src` into 15-limb `dst`, propagating carry into limb 14.
+fn addLow446_15(dst: [15]u32, src: [14]u32) [15]u32 {
+    const masked_src: [14]u32 = .{
+        src[0], src[1], src[2], src[3],  src[4],  src[5],  src[6],
+        src[7], src[8], src[9], src[10], src[11], src[12], src[13] & 0x3FFF_FFFF,
+    };
+    const low = addRaw(dst[0..14].*, masked_src);
+    const s14 = adc(dst[14], 0, low.carry);
+    return low.limbs ++ [1]u32{s14.sum};
+}
+
+/// Reduces an 896-bit unsigned integer (`wide`, 28 little-endian `u32` limbs)
+/// modulo `l = 2^446 - c` using 3 deterministic Solinas folding rounds
+/// (`2^446 == c (mod l)`) followed by 2 constant-time conditional subtractions of `l`.
+fn reduce28Limbs(wide: [28]u32) Scalar {
+    // Round 1: 896 bits (28 limbs) -> < 2^674 (22 limbs).
+    const hi1: [15]u32 = .{
+        (wide[13] >> 30) | (wide[14] << 2),
+        (wide[14] >> 30) | (wide[15] << 2),
+        (wide[15] >> 30) | (wide[16] << 2),
+        (wide[16] >> 30) | (wide[17] << 2),
+        (wide[17] >> 30) | (wide[18] << 2),
+        (wide[18] >> 30) | (wide[19] << 2),
+        (wide[19] >> 30) | (wide[20] << 2),
+        (wide[20] >> 30) | (wide[21] << 2),
+        (wide[21] >> 30) | (wide[22] << 2),
+        (wide[22] >> 30) | (wide[23] << 2),
+        (wide[23] >> 30) | (wide[24] << 2),
+        (wide[24] >> 30) | (wide[25] << 2),
+        (wide[25] >> 30) | (wide[26] << 2),
+        (wide[26] >> 30) | (wide[27] << 2),
+        wide[27] >> 30,
+    };
+    const r1 = addLow446_22(mulC15(hi1), wide[0..14].*);
+
+    // Round 2: < 2^674 (22 limbs) -> < 2^451 (15 limbs).
+    const hi2: [8]u32 = .{
+        (r1[13] >> 30) | (r1[14] << 2),
+        (r1[14] >> 30) | (r1[15] << 2),
+        (r1[15] >> 30) | (r1[16] << 2),
+        (r1[16] >> 30) | (r1[17] << 2),
+        (r1[17] >> 30) | (r1[18] << 2),
+        (r1[18] >> 30) | (r1[19] << 2),
+        (r1[19] >> 30) | (r1[20] << 2),
+        (r1[20] >> 30) | (r1[21] << 2),
+    };
+    const r2 = addLow446_15(mulC8(hi2), r1[0..14].*);
+
+    // Round 3: < 2^451 (15 limbs) -> < 2^446 + 17*c < 2*l < 2^447 (14 limbs).
+    const hi3: u64 = @as(u64, r2[13] >> 30) | (@as(u64, r2[14]) << 2);
+    const m0 = mac32(hi3, c_limbs[0], r2[0], 0);
+    const m1 = mac32(hi3, c_limbs[1], r2[1], m0.carry);
+    const m2 = mac32(hi3, c_limbs[2], r2[2], m1.carry);
+    const m3 = mac32(hi3, c_limbs[3], r2[3], m2.carry);
+    const m4 = mac32(hi3, c_limbs[4], r2[4], m3.carry);
+    const m5 = mac32(hi3, c_limbs[5], r2[5], m4.carry);
+    const m6 = mac32(hi3, c_limbs[6], r2[6], m5.carry);
+
+    const a7: u64 = @as(u64, r2[7]) +% m6.carry;
+    const a8: u64 = @as(u64, r2[8]) +% (a7 >> 32);
+    const a9: u64 = @as(u64, r2[9]) +% (a8 >> 32);
+    const a10: u64 = @as(u64, r2[10]) +% (a9 >> 32);
+    const a11: u64 = @as(u64, r2[11]) +% (a10 >> 32);
+    const a12: u64 = @as(u64, r2[12]) +% (a11 >> 32);
+    const a13: u64 = @as(u64, r2[13] & 0x3FFF_FFFF) +% (a12 >> 32);
+
+    const r3_raw: [14]u32 = .{
+        m0.lo,          m1.lo,          m2.lo,          m3.lo,
+        m4.lo,          m5.lo,          m6.lo,          @truncate(a7),
+        @truncate(a8),  @truncate(a9),  @truncate(a10), @truncate(a11),
+        @truncate(a12), @truncate(a13),
+    };
+
+    return .{ .limbs = condSubL(condSubL(r3_raw)) };
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+const testing = std.testing;
+
+fn limbsToBytes56(limbs: [14]u32) [56]u8 {
+    return (Scalar{ .limbs = limbs }).toBytes();
+}
+
+fn limbsToBytes112(limbs: [28]u32) [112]u8 {
+    return limbsToBytes56(limbs[0..14].*) ++ limbsToBytes56(limbs[14..28].*);
+}
+
+fn lMinusOne() Scalar {
+    return .{
+        .limbs = .{
+            l_limbs[0] - 1, l_limbs[1], l_limbs[2], l_limbs[3],  l_limbs[4],  l_limbs[5],  l_limbs[6],
+            l_limbs[7],     l_limbs[8], l_limbs[9], l_limbs[10], l_limbs[11], l_limbs[12], l_limbs[13],
+        },
+    };
+}
+
+fn lMinusTwo() Scalar {
+    return .{
+        .limbs = .{
+            l_limbs[0] - 2, l_limbs[1], l_limbs[2], l_limbs[3],  l_limbs[4],  l_limbs[5],  l_limbs[6],
+            l_limbs[7],     l_limbs[8], l_limbs[9], l_limbs[10], l_limbs[11], l_limbs[12], l_limbs[13],
+        },
+    };
+}
+
+fn cAsScalar() Scalar {
+    return .{
+        .limbs = .{
+            c_limbs[0], c_limbs[1], c_limbs[2], c_limbs[3], c_limbs[4], c_limbs[5], c_limbs[6],
+            0,          0,          0,          0,          0,          0,          0,
+        },
+    };
+}
+
+const PatternCtx = struct {
+    step: usize,
+    bias: usize,
+    msb: u8,
+};
+
+fn patternByte(ctx: PatternCtx, i: usize) u8 {
+    if (i == 55) return ctx.msb;
+    return @truncate(i * ctx.step + ctx.bias);
+}
+
+fn makeScalarBytes(step: usize, bias: usize, msb: u8) [56]u8 {
+    return std.mem.arrayGenerateCtx(u8, 56, PatternCtx{ .step = step, .bias = bias, .msb = msb }, &patternByte);
+}
+
+/// Independent test helper: computes the exact 112-byte little-endian product
+/// of two canonical scalars without invoking `Scalar.mul` or `u128`.
+fn exactProductBytes(a: Scalar, b: Scalar) [112]u8 {
+    const cell: struct { prod: [28]u32 } = .{ .prod = @splat(@truncate(ctMask(0))) };
+    const prod = unsafe blk: {
+        const p: [*]raw u32 = @ptrCast(@constCast(&cell.prod));
+        exactMulOuter(&a.limbs, &b.limbs, p, 0);
+        const whole: *raw [28]u32 = @ptrCast(p);
+        break :blk whole.*;
+    };
+    return limbsToBytes112(prod);
+}
+
+unsafe fn exactMulOuter(a: &[14]u32, b: &[14]u32, p: [*]raw u32, i: usize) void {
+    if (i >= 14) return;
+    const carry = exactMulInner(a[i], b, p, i, 0, 0);
+    p[i + 14] = @truncate(carry);
+    tail return exactMulOuter(a, b, p, i + 1);
+}
+
+unsafe fn exactMulInner(ai: u32, b: &[14]u32, p: [*]raw u32, i: usize, j: usize, carry: u64) u64 {
+    if (j >= 14) return carry;
+    const acc: u64 = @as(u64, ai) * @as(u64, b[j]) + @as(u64, p[i + j]) + carry;
+    p[i + j] = @truncate(acc);
+    tail return exactMulInner(ai, b, p, i, j + 1, acc >> 32);
+}
+
+test "l and c constant identity: l + c == 2^446" {
+    const c_ext = cAsScalar().limbs;
+    const sum = addRaw(l_limbs, c_ext);
+    try testing.expectEqual(@as(u1, 0), sum.carry);
+    for (0..13) |i| {
+        try testing.expectEqual(@as(u32, 0), sum.limbs[i]);
+    }
+    try testing.expectEqual(@as(u32, 0x4000_0000), sum.limbs[13]);
+    try testing.expect(c_limbs[6] >= 0x8000_0000);
+}
+
+test "fromBytesCanonical boundary values and round-trip encoding" {
+    const zero_bytes: [56]u8 = @splat(0);
+    const s0 = try Scalar.fromBytesCanonical(zero_bytes);
+    try testing.expect(s0.ctEql(Scalar.zero));
+    try testing.expectEqual(zero_bytes, s0.toBytes());
+
+    const one_bytes: [56]u8 = [1]u8{1} ++ @as([55]u8, @splat(0));
+    const s1 = try Scalar.fromBytesCanonical(one_bytes);
+    try testing.expect(s1.ctEql(Scalar.one));
+    try testing.expectEqual(one_bytes, s1.toBytes());
+
+    const lm1_bytes = limbsToBytes56(lMinusOne().limbs);
+    const slm1 = try Scalar.fromBytesCanonical(lm1_bytes);
+    try testing.expect(slm1.ctEql(lMinusOne()));
+    try testing.expectEqual(lm1_bytes, slm1.toBytes());
+
+    const l_bytes = limbsToBytes56(l_limbs);
+    try testing.expectError(error.InvalidScalar, Scalar.fromBytesCanonical(l_bytes));
+
+    const lp1_limbs = std.mem.arrayWith(u32, 14, l_limbs, 0, l_limbs[0] + 1);
+    try testing.expectError(error.InvalidScalar, Scalar.fromBytesCanonical(limbsToBytes56(lp1_limbs)));
+
+    const pow446 = std.mem.arrayWith(u32, 14, @splat(0), 13, 0x4000_0000);
+    try testing.expectError(error.InvalidScalar, Scalar.fromBytesCanonical(limbsToBytes56(pow446)));
+
+    const all_ff: [56]u8 = @splat(0xFF);
+    try testing.expectError(error.InvalidScalar, Scalar.fromBytesCanonical(all_ff));
+
+    const jb0 = std.mem.arrayWith(u32, 14, l_limbs, 6, l_limbs[6] - 1);
+    const just_below = std.mem.arrayWith(u32, 14, jb0, 0, 0xFFFF_FFFF);
+    const jb_bytes = limbsToBytes56(just_below);
+    const sjb = try Scalar.fromBytesCanonical(jb_bytes);
+    try testing.expectEqual(jb_bytes, sjb.toBytes());
+
+    const ja0 = std.mem.arrayWith(u32, 14, l_limbs, 6, l_limbs[6] + 1);
+    const just_above = std.mem.arrayWith(u32, 14, ja0, 0, 0);
+    try testing.expectError(error.InvalidScalar, Scalar.fromBytesCanonical(limbsToBytes56(just_above)));
+}
+
+test "add, sub, neg wrap-around and algebraic identities" {
+    const lm1 = lMinusOne();
+    const lm2 = lMinusTwo();
+
+    try testing.expect(lm1.add(Scalar.one).ctEql(Scalar.zero));
+    try testing.expect(Scalar.one.add(lm1).ctEql(Scalar.zero));
+    try testing.expect(lm1.add(lm1).ctEql(lm2));
+    try testing.expect(Scalar.zero.add(Scalar.zero).ctEql(Scalar.zero));
+
+    try testing.expect(Scalar.zero.sub(Scalar.one).ctEql(lm1));
+    try testing.expect(Scalar.zero.sub(Scalar.zero).ctEql(Scalar.zero));
+    try testing.expect(Scalar.zero.sub(lm1).ctEql(Scalar.one));
+    try testing.expect(lm1.sub(lm1).ctEql(Scalar.zero));
+    try testing.expect(Scalar.one.sub(Scalar.one.add(Scalar.one)).ctEql(lm1));
+
+    try testing.expect(Scalar.zero.neg().ctEql(Scalar.zero));
+    try testing.expect(Scalar.one.neg().ctEql(lm1));
+    try testing.expect(lm1.neg().ctEql(Scalar.one));
+
+    const a = try Scalar.fromBytesCanonical(makeScalarBytes(37, 13, 0x2a));
+    const b = try Scalar.fromBytesCanonical(makeScalarBytes(53, 91, 0x31));
+
+    try testing.expect(a.add(a.neg()).ctEql(Scalar.zero));
+    try testing.expect(a.neg().add(a).ctEql(Scalar.zero));
+    try testing.expect(a.neg().neg().ctEql(a));
+    try testing.expect(a.sub(b).ctEql(a.add(b.neg())));
+    try testing.expect(a.add(b).sub(b).ctEql(a));
+    try testing.expect(a.sub(b).add(b).ctEql(a));
+    try testing.expect(a.add(b).ctEql(b.add(a)));
+}
+
+test "mul identities, wrap-around, and field laws" {
+    const lm1 = lMinusOne();
+    const c_scalar = cAsScalar();
+
+    try testing.expect(Scalar.zero.mul(lm1).ctEql(Scalar.zero));
+    try testing.expect(lm1.mul(Scalar.zero).ctEql(Scalar.zero));
+    try testing.expect(Scalar.one.mul(lm1).ctEql(lm1));
+    try testing.expect(lm1.mul(Scalar.one).ctEql(lm1));
+    try testing.expect(lm1.mul(lm1).ctEql(Scalar.one));
+
+    const pow223_limbs = std.mem.arrayWith(u32, 14, @splat(0), 6, 0x8000_0000);
+    const pow223: Scalar = .{ .limbs = pow223_limbs };
+    try testing.expect(pow223.mul(pow223).ctEql(c_scalar));
+
+    const a = try Scalar.fromBytesCanonical(makeScalarBytes(37, 13, 0x2a));
+    const b = try Scalar.fromBytesCanonical(makeScalarBytes(53, 91, 0x31));
+    const d = try Scalar.fromBytesCanonical(makeScalarBytes(71, 7, 0x1c));
+
+    const expected_ab: Scalar = .{ .limbs = .{
+        0x2b685035, 0x265b3b41, 0x18dead9d, 0x29c1a3a6,
+        0x626e6b9f, 0xac799472, 0x1e925680, 0x69c2bd79,
+        0xceb3c05a, 0xe104ef94, 0x9bc3ca3f, 0x59433ec5,
+        0xa46a54bb, 0x28cdd89a,
+    } };
+    try testing.expect(a.mul(b).ctEql(expected_ab));
+
+    try testing.expect(lm1.mul(a).ctEql(a.neg()));
+    try testing.expect(a.mul(lm1).ctEql(a.neg()));
+
+    try testing.expect(a.mul(b).ctEql(b.mul(a)));
+    try testing.expect(a.mul(b).mul(d).ctEql(a.mul(b.mul(d))));
+    try testing.expect(a.mul(b.add(d)).ctEql(a.mul(b).add(a.mul(d))));
+    try testing.expect(b.add(d).mul(a).ctEql(b.mul(a).add(d.mul(a))));
+}
+
+test "fromBytesWide reference vectors and edge reductions" {
+    const c_scalar = cAsScalar();
+    const lm1 = lMinusOne();
+    const z14: [14]u32 = @splat(0);
+
+    try testing.expect(Scalar.fromBytesWide(@splat(0)).ctEql(Scalar.zero));
+
+    const wide_l: [28]u32 = l_limbs ++ z14;
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_l)).ctEql(Scalar.zero));
+
+    const wide_lp1 = std.mem.arrayWith(u32, 28, wide_l, 0, wide_l[0] + 1);
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_lp1)).ctEql(Scalar.one));
+
+    const wide_lm1 = std.mem.arrayWith(u32, 28, wide_l, 0, wide_l[0] - 1);
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_lm1)).ctEql(lm1));
+
+    const two_l = addRaw(l_limbs, l_limbs);
+    const wide_2l: [28]u32 = two_l.limbs ++ z14;
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_2l)).ctEql(Scalar.zero));
+
+    const low13_ff: [13]u32 = @splat(0xFFFF_FFFF);
+    const wide_446m1: [28]u32 = low13_ff ++ [1]u32{0x3FFF_FFFF} ++ z14;
+    const c_minus_1 = c_scalar.sub(Scalar.one);
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_446m1)).ctEql(c_minus_1));
+
+    const wide_446 = std.mem.arrayWith(u32, 28, @splat(0), 13, 0x4000_0000);
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_446)).ctEql(c_scalar));
+
+    const wide_448 = std.mem.arrayWith(u32, 28, @splat(0), 14, 1);
+    const four_c = c_scalar.add(c_scalar).add(c_scalar).add(c_scalar);
+    const expected_4c: Scalar = .{ .limbs = .{
+        0x529eec34, 0x721cf5b5, 0xc8e9c2ab, 0x7a4cf635,
+        0x44a725bf, 0xeec492d9, 0x0cd77058, 0x00000002,
+        0,          0,          0,          0,
+        0,          0,
+    } };
+    try testing.expect(four_c.ctEql(expected_4c));
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_448)).ctEql(expected_4c));
+
+    const wide_895 = std.mem.arrayWith(u32, 28, @splat(0), 27, 0x8000_0000);
+    const expected_895: Scalar = .{ .limbs = .{
+        0x824dcdb0, 0xf1a9c92b, 0xe0d8caec, 0xbd799625,
+        0xc4750c2c, 0x06b36f11, 0x2f726c1c, 0x570be7b9,
+        0xd1e23e22, 0x8d4e60a5, 0xf2683857, 0x90295e5b,
+        0xfc11db94, 0x1a01549c,
+    } };
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(wide_895)).ctEql(expected_895));
+
+    const all_ff: [112]u8 = @splat(0xFF);
+    const expected_all_ff: Scalar = .{ .limbs = .{
+        0x049b9b5f, 0xe3539257, 0xc1b195d9, 0x7af32c4b,
+        0x88ea1859, 0x0d66de23, 0x5ee4d838, 0xae17cf72,
+        0xa3c47c44, 0x1a9cc14b, 0xe4d070af, 0x2052bcb7,
+        0xf823b729, 0x3402a939,
+    } };
+    try testing.expect(Scalar.fromBytesWide(all_ff).ctEql(expected_all_ff));
+
+    // Exact large 896-bit multiple of l: (2^896 - 1) - expected_all_ff == 0 (mod l).
+    const ff14: [14]u32 = @splat(0xFFFF_FFFF);
+    const low_sub = subRaw(ff14, expected_all_ff.limbs);
+    try testing.expectEqual(@as(u1, 0), low_sub.borrow);
+    const mult_l_limbs: [28]u32 = low_sub.limbs ++ ff14;
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(mult_l_limbs)).ctEql(Scalar.zero));
+
+    const mult_l_minus_1 = std.mem.arrayWith(u32, 28, mult_l_limbs, 0, mult_l_limbs[0] - 1);
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(mult_l_minus_1)).ctEql(lm1));
+
+    const mult_l_plus_1 = std.mem.arrayWith(u32, 28, mult_l_limbs, 0, mult_l_limbs[0] + 1);
+    try testing.expect(Scalar.fromBytesWide(limbsToBytes112(mult_l_plus_1)).ctEql(Scalar.one));
+}
+
+fn p3Byte(i: usize) u8 {
+    if (i == 55) return 0x3f;
+    return @truncate(0xFF -% i *% 3);
+}
+
+test "fromBytesWide consistency with mul across multiple pairs" {
+    const lm1 = lMinusOne();
+    const lm2 = lMinusTwo();
+    const c_scalar = cAsScalar();
+
+    const p1_bytes = makeScalarBytes(19, 5, 0x3e);
+    const p2_bytes = makeScalarBytes(97, 211, 0x15);
+    const p3_bytes = std.mem.arrayGenerate(u8, 56, &p3Byte);
+
+    const samples = [_]Scalar{
+        Scalar.zero,
+        Scalar.one,
+        lm1,
+        lm2,
+        c_scalar,
+        try Scalar.fromBytesCanonical(p1_bytes),
+        try Scalar.fromBytesCanonical(p2_bytes),
+        try Scalar.fromBytesCanonical(p3_bytes),
+    };
+
+    for (samples) |a| {
+        for (samples) |b| {
+            const prod_bytes = exactProductBytes(a, b);
+            const from_wide = Scalar.fromBytesWide(prod_bytes);
+            const from_mul = a.mul(b);
+            try testing.expect(from_wide.ctEql(from_mul));
+            const reparsed = try Scalar.fromBytesCanonical(from_mul.toBytes());
+            try testing.expect(reparsed.ctEql(from_mul));
+        }
+    }
+}
+
+test "bit extraction, ctEql, isZero, and comptime evaluation" {
+    for (0..448) |idx| {
+        try testing.expectEqual(@as(u1, 0), Scalar.zero.bit(@intCast(idx)));
+    }
+    try testing.expectEqual(@as(u1, 1), Scalar.one.bit(0));
+    for (1..448) |idx| {
+        try testing.expectEqual(@as(u1, 0), Scalar.one.bit(@intCast(idx)));
+    }
+
+    const lm1 = lMinusOne();
+    try testing.expectEqual(@as(u1, 0), lm1.bit(0));
+    try testing.expectEqual(@as(u1, 1), lm1.bit(1));
+    try testing.expectEqual(@as(u1, 1), lm1.bit(445));
+    try testing.expectEqual(@as(u1, 0), lm1.bit(446));
+    try testing.expectEqual(@as(u1, 0), lm1.bit(447));
+
+    const lm1_bytes = lm1.toBytes();
+    for (0..448) |idx| {
+        const expected: u1 = @truncate(lm1_bytes[idx >> 3] >> @as(u3, @truncate(idx)));
+        try testing.expectEqual(expected, lm1.bit(@intCast(idx)));
+    }
+
+    for (0..14) |limb_idx| {
+        const s: Scalar = .{ .limbs = std.mem.arrayWith(u32, 14, @splat(0), limb_idx, 1) };
+        try testing.expect(!s.isZero());
+        try testing.expect(!s.ctEql(Scalar.zero));
+        try testing.expect(s.ctEql(s));
+
+        const perturbed: Scalar = .{ .limbs = std.mem.arrayWith(u32, 14, lm1.limbs, limb_idx, lm1.limbs[limb_idx] ^ (1 << 5)) };
+        try testing.expect(!lm1.ctEql(perturbed));
+        try testing.expect(!perturbed.ctEql(lm1));
+    }
+
+    comptime {
+        const two = Scalar.one.add(Scalar.one);
+        const ct_lm1 = Scalar.zero.sub(Scalar.one);
+        std.debug.assert(ct_lm1.mul(ct_lm1).ctEql(Scalar.one));
+        std.debug.assert(two.add(two.neg()).isZero());
+    }
+}
+
+test "SecretScalar affine ownership, freeze sharing, redacted format, and auto-deinit" {
+    const a_bytes = makeScalarBytes(41, 17, 0x25);
+    const b_bytes = makeScalarBytes(67, 103, 0x19);
+
+    const sa = try SecretScalar.fromBytesCanonical(a_bytes);
+    const sb = try SecretScalar.fromBytesCanonical(b_bytes);
+    const sum = sa.add(&sb);
+    const diff = sum.sub(&sb);
+    try testing.expect(diff.ctEql(&sa));
+    try testing.expect(!sa.isZero());
+
+    // Redacted formatting prevents secret scalar leakage in logs.
+    const formatted, const len = try std.fmt.bufPrint(64, "{f}", .{sa.redacted()});
+    try testing.expectEqualStrings("SecretScalar([REDACTED])", formatted[0..len]);
+
+    // Deeply freezing a SecretScalar allows safe read-only sharing.
+    const frozen_a: frozen SecretScalar = freeze(move sa);
+    try testing.expectEqual(a_bytes, (&frozen_a).toBytes());
+
+    // Explicit early consumption via `zeroize` (`sb` and `sum`/`diff` auto-drop at scope exit).
+    sb.zeroize();
+}

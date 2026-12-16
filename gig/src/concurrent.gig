@@ -1,0 +1,669 @@
+//! Structured concurrency (`scope`, `spawn`, `join`) and stackful coroutine (`std.Io`)
+//! primitives for Decaf448 (RFC 9496) in pure safe Gig — zero `async`/`await` coloring,
+//! zero `var`, and zero `unsafe` blocks.
+//!
+//! Why stackful coroutines + structured concurrency instead of `async`?
+//! - **Zero function coloring:** Every `Io`-aware operation (`doubleScalarMulBase`,
+//!   `multiScalarMul`, `sumDecodedElements`, `validatePublicKeysBatch`,
+//!   `derivePublicKeysFixed`, `tweakAddPublicBatchFixed`, `derivePublicKeysAlloc`,
+//!   `tweakAddPublicBatchRegion`) is an ordinary function taking `io: std.Io`.
+//! - **Runtime-agnostic execution:** Pass `std.Io.FiberBackend` (`Evented`) to
+//!   interleave tasks cooperatively on lightweight guarded fiber stacks, or pass
+//!   `std.Io.Threaded` to execute the exact same `scope(io)` tasks in parallel
+//!   across OS threads with zero code changes.
+//! - **Compile-time borrow & cancellation safety:** Every spawned task is lexically
+//!   bound to its enclosing `scope(io)`. Normal exit drains all tasks; any error
+//!   (`error.InvalidSecretKey`, `error.InvalidPublicKey`, `error.InvalidElement`)
+//!   or external `io.requestCancel()` cancels sibling tasks at their next public
+//!   `io.yield()` checkpoint and waits in an uncancelable drain before returning,
+//!   so borrowed stack slices (`[]Element`, `[]Scalar`, `[][56]u8`) can never dangle.
+//! - **Bounded-wave O(1) stack loops:** Dynamic slice operations process bounded
+//!   waves of 4 concurrent tasks per `scope(io)` and advance across waves via
+//!   guaranteed `tail return`, bounding both stack depth and peak task count.
+
+const std = @import("std");
+const scalar_mod = @import("scalar.gig");
+const Scalar = scalar_mod.Scalar;
+const SecretScalar = scalar_mod.SecretScalar;
+const decaf448 = @import("decaf448.gig");
+const Element = decaf448.Element;
+const keys = @import("keys.gig");
+const SecretKey = keys.SecretKey;
+const PublicKey = keys.PublicKey;
+const Tweak = keys.Tweak;
+
+/// Error returned when parallel slice arguments (`points`, `scalars`) differ in length.
+pub const BatchError = error{
+    LengthMismatch,
+};
+
+// ============================================================================
+// Concurrent Double-Base & Multi-Scalar Multiplication
+// ============================================================================
+
+/// Computes `base_scalar * G + point_scalar * point` (the Schnorr / EdDSA /
+/// Chaum-Pedersen verification combination) concurrently across two tasks in
+/// `scope(io)` without heap allocation or `async` coloring.
+pub fn doubleScalarMulBase(
+    io: std.Io,
+    base_scalar: Scalar,
+    point: Element,
+    point_scalar: Scalar,
+) std.Io.Cancelable!Element {
+    try io.checkCancel();
+    return blk: {
+        scope(io) {
+            const t_base = spawn Element.scalarMulBaseIo(base_scalar, io);
+            const t_point = spawn Element.scalarMulIo(point, point_scalar, io);
+            const r_base = try join t_base;
+            const r_point = try join t_point;
+            break :blk r_base.add(r_point);
+        }
+    };
+}
+
+/// Computes `base_scalar * G + point_scalar * point` concurrently using deeply
+/// frozen `SecretScalar` values (`freeze(move s)`), demonstrating lock-free
+/// read-only secret sharing across concurrent stackful coroutines.
+pub fn doubleScalarMulBaseFrozen(
+    io: std.Io,
+    base_scalar: frozen SecretScalar,
+    point: Element,
+    point_scalar: frozen SecretScalar,
+) std.Io.Cancelable!Element {
+    try io.checkCancel();
+    return blk: {
+        scope(io) {
+            const t_base = spawn scalarMulBaseFrozenWorker(base_scalar, io);
+            const t_point = spawn scalarMulFrozenWorker(point, point_scalar, io);
+            const r_base = try join t_base;
+            const r_point = try join t_point;
+            break :blk r_base.add(r_point);
+        }
+    };
+}
+
+fn scalarMulBaseFrozenWorker(scalar: frozen SecretScalar, io: std.Io) std.Io.Cancelable!Element {
+    return Element.scalarMulBaseSecretIo(&scalar, io);
+}
+
+fn scalarMulFrozenWorker(point: Element, scalar: frozen SecretScalar, io: std.Io) std.Io.Cancelable!Element {
+    return point.scalarMulSecretIo(&scalar, io);
+}
+
+/// Computes the multi-scalar multiplication `sum_{i=0}^{n-1} scalars[i] * points[i]`
+/// in bounded 4-task `scope(io)` waves with O(1) stack (`tail return`) and zero
+/// heap allocation.
+///
+/// Returns `error.LengthMismatch` if `points.len != scalars.len`, or
+/// `error.Canceled` if `io` is canceled before or during execution.
+pub fn multiScalarMul(
+    io: std.Io,
+    points: []Element,
+    scalars: []Scalar,
+) (BatchError || std.Io.Cancelable)!Element {
+    if (points.len != scalars.len) return error.LengthMismatch;
+    try io.checkCancel();
+    return multiScalarMulWave(io, points, scalars, 0, Element.identity);
+}
+
+fn multiScalarMulWave(
+    io: std.Io,
+    points: []Element,
+    scalars: []Scalar,
+    offset: usize,
+    acc: Element,
+) std.Io.Cancelable!Element {
+    const rem = points.len - offset;
+    if (rem == 0) return acc;
+
+    if (rem >= 4) {
+        const wave_sum = try msmWave4(
+            io,
+            points[offset .. offset + 4],
+            scalars[offset .. offset + 4],
+        );
+        tail return multiScalarMulWave(io, points, scalars, offset + 4, acc.add(wave_sum));
+    }
+    if (rem == 3) {
+        const wave_sum = try msmWave3(
+            io,
+            points[offset .. offset + 3],
+            scalars[offset .. offset + 3],
+        );
+        return acc.add(wave_sum);
+    }
+    if (rem == 2) {
+        const wave_sum = try msmWave2(
+            io,
+            points[offset .. offset + 2],
+            scalars[offset .. offset + 2],
+        );
+        return acc.add(wave_sum);
+    }
+    const single = try points[offset].scalarMulIo(scalars[offset], io);
+    return acc.add(single);
+}
+
+fn msmWave4(io: std.Io, pts: []Element, scs: []Scalar) std.Io.Cancelable!Element {
+    return blk: {
+        scope(io) {
+            const t0 = spawn Element.scalarMulIo(pts[0], scs[0], io);
+            const t1 = spawn Element.scalarMulIo(pts[1], scs[1], io);
+            const t2 = spawn Element.scalarMulIo(pts[2], scs[2], io);
+            const t3 = spawn Element.scalarMulIo(pts[3], scs[3], io);
+            const r0 = try join t0;
+            const r1 = try join t1;
+            const r2 = try join t2;
+            const r3 = try join t3;
+            break :blk r0.add(r1).add(r2.add(r3));
+        }
+    };
+}
+
+fn msmWave3(io: std.Io, pts: []Element, scs: []Scalar) std.Io.Cancelable!Element {
+    return blk: {
+        scope(io) {
+            const t0 = spawn Element.scalarMulIo(pts[0], scs[0], io);
+            const t1 = spawn Element.scalarMulIo(pts[1], scs[1], io);
+            const t2 = spawn Element.scalarMulIo(pts[2], scs[2], io);
+            const r0 = try join t0;
+            const r1 = try join t1;
+            const r2 = try join t2;
+            break :blk r0.add(r1).add(r2);
+        }
+    };
+}
+
+fn msmWave2(io: std.Io, pts: []Element, scs: []Scalar) std.Io.Cancelable!Element {
+    return blk: {
+        scope(io) {
+            const t0 = spawn Element.scalarMulIo(pts[0], scs[0], io);
+            const t1 = spawn Element.scalarMulIo(pts[1], scs[1], io);
+            const r0 = try join t0;
+            const r1 = try join t1;
+            break :blk r0.add(r1);
+        }
+    };
+}
+
+// ============================================================================
+// Concurrent Batch Validation & Decoding with Structured Early Cancellation
+// ============================================================================
+
+fn decodeElementIo(bytes: [56]u8, io: std.Io) (error{InvalidElement} || std.Io.Cancelable)!Element {
+    try io.yield();
+    return Element.decode(bytes);
+}
+
+fn validatePubKeyIo(bytes: [56]u8, io: std.Io) (error{InvalidPublicKey} || std.Io.Cancelable)!void {
+    try io.yield();
+    return keys.validatePublicKey(bytes);
+}
+
+/// Concurrently decodes canonical 56-byte RFC 9496 element encodings and returns
+/// their group sum using bounded 4-task `scope(io)` waves with zero heap allocation.
+///
+/// If any encoding is invalid (`error.InvalidElement`), `scope(io)` cancels
+/// sibling tasks in the wave and drains all coroutines/threads before returning.
+pub fn sumDecodedElements(
+    io: std.Io,
+    encodings: [][56]u8,
+) (error{InvalidElement} || std.Io.Cancelable)!Element {
+    try io.checkCancel();
+    return sumDecodedWave(io, encodings, 0, Element.identity);
+}
+
+fn sumDecodedWave(
+    io: std.Io,
+    encodings: [][56]u8,
+    offset: usize,
+    acc: Element,
+) (error{InvalidElement} || std.Io.Cancelable)!Element {
+    const rem = encodings.len - offset;
+    if (rem == 0) return acc;
+
+    if (rem >= 4) {
+        const wave = try decodeWave4(io, encodings[offset .. offset + 4]);
+        tail return sumDecodedWave(io, encodings, offset + 4, acc.add(wave));
+    }
+    if (rem == 3) {
+        const wave = try decodeWave3(io, encodings[offset .. offset + 3]);
+        return acc.add(wave);
+    }
+    if (rem == 2) {
+        const wave = try decodeWave2(io, encodings[offset .. offset + 2]);
+        return acc.add(wave);
+    }
+    const single = try decodeElementIo(encodings[offset], io);
+    return acc.add(single);
+}
+
+fn decodeWave4(io: std.Io, encs: [][56]u8) (error{InvalidElement} || std.Io.Cancelable)!Element {
+    return blk: {
+        scope(io) {
+            const t0 = spawn decodeElementIo(encs[0], io);
+            const t1 = spawn decodeElementIo(encs[1], io);
+            const t2 = spawn decodeElementIo(encs[2], io);
+            const t3 = spawn decodeElementIo(encs[3], io);
+            const e0 = try join t0;
+            const e1 = try join t1;
+            const e2 = try join t2;
+            const e3 = try join t3;
+            break :blk e0.add(e1).add(e2.add(e3));
+        }
+    };
+}
+
+fn decodeWave3(io: std.Io, encs: [][56]u8) (error{InvalidElement} || std.Io.Cancelable)!Element {
+    return blk: {
+        scope(io) {
+            const t0 = spawn decodeElementIo(encs[0], io);
+            const t1 = spawn decodeElementIo(encs[1], io);
+            const t2 = spawn decodeElementIo(encs[2], io);
+            const e0 = try join t0;
+            const e1 = try join t1;
+            const e2 = try join t2;
+            break :blk e0.add(e1).add(e2);
+        }
+    };
+}
+
+fn decodeWave2(io: std.Io, encs: [][56]u8) (error{InvalidElement} || std.Io.Cancelable)!Element {
+    return blk: {
+        scope(io) {
+            const t0 = spawn decodeElementIo(encs[0], io);
+            const t1 = spawn decodeElementIo(encs[1], io);
+            const e0 = try join t0;
+            const e1 = try join t1;
+            break :blk e0.add(e1);
+        }
+    };
+}
+
+/// Concurrently validates a slice of 56-byte Decaf448 public keys (rejecting
+/// non-canonical, negative, non-square, and all-zero identity encodings) across
+/// bounded 4-task `scope(io)` waves.
+pub fn validatePublicKeysBatch(
+    io: std.Io,
+    public_keys: [][56]u8,
+) (error{InvalidPublicKey} || std.Io.Cancelable)!void {
+    try io.checkCancel();
+    return validatePubKeysWave(io, public_keys, 0);
+}
+
+fn validatePubKeysWave(
+    io: std.Io,
+    public_keys: [][56]u8,
+    offset: usize,
+) (error{InvalidPublicKey} || std.Io.Cancelable)!void {
+    const rem = public_keys.len - offset;
+    if (rem == 0) return;
+
+    if (rem >= 4) {
+        try validateWave4(io, public_keys[offset .. offset + 4]);
+        tail return validatePubKeysWave(io, public_keys, offset + 4);
+    }
+    if (rem == 3) {
+        return validateWave3(io, public_keys[offset .. offset + 3]);
+    }
+    if (rem == 2) {
+        return validateWave2(io, public_keys[offset .. offset + 2]);
+    }
+    return validatePubKeyIo(public_keys[offset], io);
+}
+
+fn validateWave4(io: std.Io, pks: [][56]u8) (error{InvalidPublicKey} || std.Io.Cancelable)!void {
+    scope(io) {
+        const t0 = spawn validatePubKeyIo(pks[0], io);
+        const t1 = spawn validatePubKeyIo(pks[1], io);
+        const t2 = spawn validatePubKeyIo(pks[2], io);
+        const t3 = spawn validatePubKeyIo(pks[3], io);
+        try join t0;
+        try join t1;
+        try join t2;
+        try join t3;
+    }
+}
+
+fn validateWave3(io: std.Io, pks: [][56]u8) (error{InvalidPublicKey} || std.Io.Cancelable)!void {
+    scope(io) {
+        const t0 = spawn validatePubKeyIo(pks[0], io);
+        const t1 = spawn validatePubKeyIo(pks[1], io);
+        const t2 = spawn validatePubKeyIo(pks[2], io);
+        try join t0;
+        try join t1;
+        try join t2;
+    }
+}
+
+fn validateWave2(io: std.Io, pks: [][56]u8) (error{InvalidPublicKey} || std.Io.Cancelable)!void {
+    scope(io) {
+        const t0 = spawn validatePubKeyIo(pks[0], io);
+        const t1 = spawn validatePubKeyIo(pks[1], io);
+        try join t0;
+        try join t1;
+    }
+}
+
+// ============================================================================
+// Concurrent Batch Key Derivation & Homomorphic Tweaking (Stack, Region, Heap)
+// ============================================================================
+
+/// Zero-allocation fixed-array concurrent public key derivation (`[N]PublicKey`)
+/// using recursive structured `scope(io)` task trees.
+pub fn derivePublicKeysFixed(
+    comptime N: usize,
+    io: std.Io,
+    secret_keys: [N][56]u8,
+) (error{InvalidSecretKey} || std.Io.Cancelable)![N]PublicKey {
+    if (N == 0) return .{};
+    if (N == 1) {
+        const pk_bytes = try keys.derivePublicKeyIo(secret_keys[0], io);
+        return .{.{ .bytes = pk_bytes }};
+    }
+    const mid = N / 2;
+    return blk: {
+        scope(io) {
+            const left_in: [mid][56]u8 = secret_keys[0..mid].*;
+            const right_in: [N - mid][56]u8 = secret_keys[mid..N].*;
+            const t_left = spawn derivePublicKeysFixed(mid, io, left_in);
+            const t_right = spawn derivePublicKeysFixed(N - mid, io, right_in);
+            const left_out = try join t_left;
+            const right_out = try join t_right;
+            break :blk left_out ++ right_out;
+        }
+    };
+}
+
+/// Zero-allocation fixed-array concurrent homomorphic public-key tweaking
+/// (`base_pk + tweaks[i] * G`, e.g., HD wallet child derivation) across `scope(io)`.
+pub fn tweakAddPublicBatchFixed(
+    comptime N: usize,
+    io: std.Io,
+    base_pk: PublicKey,
+    tweaks: [N][56]u8,
+) (error{ InvalidPublicKey, InvalidTweak } || std.Io.Cancelable)![N]PublicKey {
+    if (N == 0) return .{};
+    if (N == 1) {
+        const pk_bytes = try keys.tweakAddPublicIo(base_pk.bytes, tweaks[0], io);
+        return .{.{ .bytes = pk_bytes }};
+    }
+    const mid = N / 2;
+    return blk: {
+        scope(io) {
+            const left_in: [mid][56]u8 = tweaks[0..mid].*;
+            const right_in: [N - mid][56]u8 = tweaks[mid..N].*;
+            const t_left = spawn tweakAddPublicBatchFixed(mid, io, base_pk, left_in);
+            const t_right = spawn tweakAddPublicBatchFixed(N - mid, io, base_pk, right_in);
+            const left_out = try join t_left;
+            const right_out = try join t_right;
+            break :blk left_out ++ right_out;
+        }
+    };
+}
+
+/// Derives a dynamic batch of public keys concurrently in 4-task `scope(io)` waves,
+/// returning an affine `unique std.mem.OwnedSlice(PublicKey)` (freed via
+/// `alloc.free(PublicKey, move out)`). Automatically frees `out` if any key fails
+/// validation or `io` is canceled.
+pub fn derivePublicKeysAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    secret_keys: [][56]u8,
+) (error{ InvalidSecretKey, OutOfMemory } || std.Io.Cancelable)!unique std.mem.OwnedSlice(PublicKey) {
+    try io.checkCancel();
+    const out = try alloc.alloc(PublicKey, secret_keys.len, PublicKey.generator);
+    return fillDerivedWave(alloc, io, secret_keys, 0, move out);
+}
+
+fn fillDerivedWave(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    secret_keys: [][56]u8,
+    offset: usize,
+    out: unique std.mem.OwnedSlice(PublicKey),
+) (error{InvalidSecretKey} || std.Io.Cancelable)!unique std.mem.OwnedSlice(PublicKey) {
+    const rem = secret_keys.len - offset;
+    if (rem == 0) return move out;
+
+    if (rem >= 4) {
+        const batch_in: [4][56]u8 = .{
+            secret_keys[offset + 0],
+            secret_keys[offset + 1],
+            secret_keys[offset + 2],
+            secret_keys[offset + 3],
+        };
+        const batch_out = derivePublicKeysFixed(4, io, batch_in) catch |err| {
+            alloc.free(PublicKey, move out);
+            return err;
+        };
+        const o0 = out.set(offset + 0, batch_out[0]);
+        const o1 = o0.set(offset + 1, batch_out[1]);
+        const o2 = o1.set(offset + 2, batch_out[2]);
+        const o3 = o2.set(offset + 3, batch_out[3]);
+        tail return fillDerivedWave(alloc, io, secret_keys, offset + 4, move o3);
+    }
+
+    const single_bytes = keys.derivePublicKeyIo(secret_keys[offset], io) catch |err| {
+        alloc.free(PublicKey, move out);
+        return err;
+    };
+    const next_out = out.set(offset, .{ .bytes = single_bytes });
+    tail return fillDerivedWave(alloc, io, secret_keys, offset + 1, move next_out);
+}
+
+/// Derives a dynamic batch of additively tweaked child public keys (`base_pk + tweaks[i] * G`)
+/// concurrently in 4-task `scope(io)` waves, returning an affine
+/// `unique std.mem.OwnedSlice(PublicKey)`.
+pub fn tweakAddPublicBatchAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    base_pk: PublicKey,
+    tweaks: [][56]u8,
+) (error{ InvalidPublicKey, InvalidTweak, OutOfMemory } || std.Io.Cancelable)!unique std.mem.OwnedSlice(PublicKey) {
+    try io.checkCancel();
+    const out = try alloc.alloc(PublicKey, tweaks.len, PublicKey.generator);
+    return fillTweakedWave(alloc, io, base_pk, tweaks, 0, move out);
+}
+
+fn fillTweakedWave(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    base_pk: PublicKey,
+    tweaks: [][56]u8,
+    offset: usize,
+    out: unique std.mem.OwnedSlice(PublicKey),
+) (error{ InvalidPublicKey, InvalidTweak } || std.Io.Cancelable)!unique std.mem.OwnedSlice(PublicKey) {
+    const rem = tweaks.len - offset;
+    if (rem == 0) return move out;
+
+    if (rem >= 4) {
+        const batch_in: [4][56]u8 = .{
+            tweaks[offset + 0],
+            tweaks[offset + 1],
+            tweaks[offset + 2],
+            tweaks[offset + 3],
+        };
+        const batch_out = tweakAddPublicBatchFixed(4, io, base_pk, batch_in) catch |err| {
+            alloc.free(PublicKey, move out);
+            return err;
+        };
+        const o0 = out.set(offset + 0, batch_out[0]);
+        const o1 = o0.set(offset + 1, batch_out[1]);
+        const o2 = o1.set(offset + 2, batch_out[2]);
+        const o3 = o2.set(offset + 3, batch_out[3]);
+        tail return fillTweakedWave(alloc, io, base_pk, tweaks, offset + 4, move o3);
+    }
+
+    const single_bytes = keys.tweakAddPublicIo(base_pk.bytes, tweaks[offset], io) catch |err| {
+        alloc.free(PublicKey, move out);
+        return err;
+    };
+    const next_out = out.set(offset, .{ .bytes = single_bytes });
+    tail return fillTweakedWave(alloc, io, base_pk, tweaks, offset + 1, move next_out);
+}
+
+/// Derives a dynamic batch of additively tweaked child public keys into a lexical
+/// Gig `region name { ... }` (`std.lang.Region`), returning a region-bound slice
+/// `region(r) []PublicKey` whose escape past the region is rejected at compile time.
+pub fn tweakAddPublicBatchRegion(
+    r: std.lang.Region,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    base_pk: PublicKey,
+    tweaks: [][56]u8,
+) region(r) (error{ InvalidPublicKey, InvalidTweak, OutOfMemory } || std.Io.Cancelable)![]PublicKey {
+    const owned = try tweakAddPublicBatchAlloc(alloc, io, base_pk, tweaks);
+    defer alloc.free(PublicKey, move owned);
+    return r.dupe(PublicKey, owned.asSlice());
+}
+
+// ============================================================================
+// Unit Tests (Compile-Checked on All Targets; Fiber + Thread Runtime on Linux)
+// ============================================================================
+
+const builtin = @import("builtin");
+const testing = std.testing;
+
+test "multiScalarMul empty and single-element paths + cancellation on all targets" {
+    const fb = std.Io.FiberBackend.init();
+    defer fb.deinit();
+    const io = fb.io();
+
+    const empty_pts = [0]Element{};
+    const empty_scs = [0]Scalar{};
+    const id_res = try multiScalarMul(io, &empty_pts, &empty_scs);
+    try testing.expect(id_res.isIdentity());
+
+    const one_pt = [1]Element{Element.generator};
+    const one_sc = [1]Scalar{Scalar.fromU64(7)};
+    const mismatch_scs = [2]Scalar{ Scalar.one, Scalar.one };
+    try testing.expectError(error.LengthMismatch, multiScalarMul(io, &one_pt, &mismatch_scs));
+
+    const seven_g = try multiScalarMul(io, &one_pt, &one_sc);
+    try testing.expectEqual(Element.scalarMulBase(Scalar.fromU64(7)).encode(), seven_g.encode());
+    try testing.expect(fb.yieldCount() >= 6);
+
+    // Pre-canceled `Io` aborts immediately with `error.Canceled`.
+    io.requestCancel();
+    try testing.expectError(error.Canceled, multiScalarMul(io, &one_pt, &one_sc));
+}
+
+fn runScopeConcurrencySuite(io: std.Io) !void {
+    // 1. Concurrent doubleScalarMulBase: 5*G + 9*(3*G) == 32*G.
+    const p3 = Element.scalarMulBase(Scalar.fromU64(3));
+    const dbl_res = try doubleScalarMulBase(io, Scalar.fromU64(5), p3, Scalar.fromU64(9));
+    try testing.expectEqual(Element.scalarMulBase(Scalar.fromU64(32)).encode(), dbl_res.encode());
+
+    // 2. Concurrent doubleScalarMulBaseFrozen with `freeze(move SecretScalar)`.
+    const s5 = freeze(move SecretScalar.fromScalar(Scalar.fromU64(5)));
+    const s9 = freeze(move SecretScalar.fromScalar(Scalar.fromU64(9)));
+    const frozen_res = try doubleScalarMulBaseFrozen(io, s5, p3, s9);
+    try testing.expectEqual(dbl_res.encode(), frozen_res.encode());
+
+    // 3. Multi-wave multiScalarMul (6 terms = 4-task wave + 2-task wave):
+    //    1*(1G) + 2*(2G) + 3*(3G) + 4*(4G) + 5*(5G) + 6*(6G) = (1+4+9+16+25+36)*G = 91*G.
+    const pts = [6]Element{
+        Element.scalarMulBase(Scalar.fromU64(1)),
+        Element.scalarMulBase(Scalar.fromU64(2)),
+        Element.scalarMulBase(Scalar.fromU64(3)),
+        Element.scalarMulBase(Scalar.fromU64(4)),
+        Element.scalarMulBase(Scalar.fromU64(5)),
+        Element.scalarMulBase(Scalar.fromU64(6)),
+    };
+    const scs = [6]Scalar{
+        Scalar.fromU64(1),
+        Scalar.fromU64(2),
+        Scalar.fromU64(3),
+        Scalar.fromU64(4),
+        Scalar.fromU64(5),
+        Scalar.fromU64(6),
+    };
+    const msm = try multiScalarMul(io, &pts, &scs);
+    try testing.expectEqual(Element.scalarMulBase(Scalar.fromU64(91)).encode(), msm.encode());
+
+    // 4. Concurrent derivePublicKeysFixed & tweakAddPublicBatchFixed homomorphism.
+    const sk_batch = [4][56]u8{
+        Scalar.fromU64(11).toBytes(),
+        Scalar.fromU64(22).toBytes(),
+        Scalar.fromU64(33).toBytes(),
+        Scalar.fromU64(44).toBytes(),
+    };
+    const pks = try derivePublicKeysFixed(4, io, sk_batch);
+    for (pks, 0..) |pk, idx| {
+        const expected = Element.scalarMulBase(Scalar.fromU64(@intCast((idx + 1) * 11))).encode();
+        try testing.expectEqual(expected, pk.toBytes());
+    }
+
+    const base_sk = try SecretKey.fromScalar(Scalar.fromU64(100));
+    const base_pk = base_sk.publicKey();
+    const tweaks = [4][56]u8{
+        Scalar.fromU64(1).toBytes(),
+        Scalar.fromU64(2).toBytes(),
+        Scalar.fromU64(3).toBytes(),
+        Scalar.fromU64(4).toBytes(),
+    };
+    const child_pks = try tweakAddPublicBatchFixed(4, io, base_pk, tweaks);
+    for (child_pks, 0..) |cpk, idx| {
+        const tw = Tweak.fromScalar(Scalar.fromU64(@intCast(idx + 1)));
+        const child_sk = try base_sk.tweakAdd(&tw);
+        try testing.expect(child_sk.publicKey().ctEql(cpk));
+    }
+
+    // 5. Concurrent batch validation + structured early-cancellation on invalid key.
+    const valid_pk_bytes = [5][56]u8{
+        pks[0].toBytes(),
+        pks[1].toBytes(),
+        pks[2].toBytes(),
+        pks[3].toBytes(),
+        base_pk.toBytes(),
+    };
+    try validatePublicKeysBatch(io, &valid_pk_bytes);
+
+    const sum_elems = try sumDecodedElements(io, &valid_pk_bytes);
+    // (11 + 22 + 33 + 44 + 100) * G = 210 * G
+    try testing.expectEqual(Element.scalarMulBase(Scalar.fromU64(210)).encode(), sum_elems.encode());
+
+    // Injecting an all-zero identity key triggers structured cancel + drain across sibling tasks.
+    const bad_pk_batch = [4][56]u8{
+        pks[0].toBytes(),
+        @splat(0),
+        pks[2].toBytes(),
+        pks[3].toBytes(),
+    };
+    try testing.expectError(error.InvalidPublicKey, validatePublicKeysBatch(io, &bad_pk_batch));
+
+    // 6. Heap-owned (`unique OwnedSlice`) + lexical `region` batch derivation.
+    const alloc = std.heap.page_allocator;
+    const owned_pks = try derivePublicKeysAlloc(alloc, io, &sk_batch);
+    try testing.expectEqual(@as(usize, 4), owned_pks.asSlice().len);
+    try testing.expect(owned_pks.get(2).ctEql(pks[2]));
+    alloc.free(PublicKey, move owned_pks);
+
+    region child_batch {
+        const region_pks = try tweakAddPublicBatchRegion(child_batch, alloc, io, base_pk, &tweaks);
+        try testing.expectEqual(@as(usize, 4), region_pks.len);
+        try testing.expect(region_pks[3].ctEql(child_pks[3]));
+    }
+}
+
+test "structured concurrency suite over cooperative stackful fibers and parallel OS threads" {
+    _ = &runScopeConcurrencySuite;
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
+        // Fiber `Scope.spawnTask` and `Io.Threaded` syscalls currently execute on Linux x86_64
+        // (compile-verified on all targets, matching Gig's own concurrency test suite).
+        return;
+    }
+
+    // Mode 1: Cooperative stackful coroutines (`FiberBackend`).
+    const fb = std.Io.FiberBackend.init();
+    defer fb.deinit();
+    try runScopeConcurrencySuite(fb.io());
+    try testing.expect(fb.yieldCount() > 0);
+
+    // Mode 2: Parallel OS threads (`Io.Threaded`).
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    try runScopeConcurrencySuite(th.io());
+}

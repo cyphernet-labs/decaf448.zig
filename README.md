@@ -3,7 +3,7 @@
 *__NB: The library has not undergone a full audit yet; use it at your own risks.
 It is strictly advised against using the library in any production system.__*
 
-A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), and a typed Python package (`decaf448`).
+A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a memory-safe **[Gig](https://gig-lang.org)** implementation with structured concurrency and stackful coroutines (`gig/`), a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), and a typed Python package (`decaf448`).
 
 Designed for security-critical systems and bare-metal embedded targets:
 
@@ -189,6 +189,20 @@ uv venv .venv --python 3.12
 uv tool run maturin develop --uv
 .venv/bin/python -m unittest discover -s tests -v
 ```
+
+### Gig Package (`gig/` — Memory-Safe + Stackful Coroutines)
+
+The [`gig/`](gig/README.md) directory provides a complete standalone implementation in **[Gig](https://gig-lang.org)** ([`UBIDECO/gig`](https://github.com/UBIDECO/gig)) with zero `var` / `&mut`, affine `unique` secret types (`SecretKey`, `Tweak`, `SecretScalar`) that wipe themselves automatically on scope exit (`deinit`), `freeze` deep immutability, lexical `region` arenas, and structured concurrency (`scope`, `spawn`, `join`) over cooperative stackful coroutines (`std.Io.FiberBackend`) or OS threads (`std.Io.Threaded`) without `async` function coloring:
+
+```gig
+const raw_sk = try decaf448.SecretKey.fromBytesWide(seed);
+const pk = raw_sk.publicKey();
+const shared_sk = freeze(move raw_sk);
+
+const r_point = try decaf448.doubleScalarMulBase(io, s, pk.toElement(), e.neg());
+```
+
+See [`gig/README.md`](gig/README.md) and [`gig/examples/concurrent_wallet.gig`](gig/examples/concurrent_wallet.gig) for build and test commands.
 
 ---
 
