@@ -18,9 +18,11 @@
 //!   Consequently:
 //!   - `add` and `sub` fold carries in a single branchless parallel hop
 //!     (`carryHop32`) with zero serial dependency chain across limbs.
-//!   - 2-level `u32 * u32 -> u64` Karatsuba Goldilocks products (`mul`, `sq`)
-//!     fit strictly below 2^63 in `u64` (zero `u128` helpers on 32-bit MCUs)
-//!     and fold in two parallel hops (`carryHop64`).
+//!   - `mul` and `sq` are plain schoolbook products over the 8 limb *pairs*
+//!     `limbs[m] + phi * limbs[m + 8]` (see "Limb Pairs" below), built only from
+//!     `u32 * u32 -> u64` products (zero `u128` helpers on 32-bit MCUs). Every
+//!     term is added, never subtracted, every accumulator stays below 2^62, and
+//!     the result folds in two parallel hops (`carryPairs`).
 //!   - Canonical reduction to `[0, p - 1]` normalizes limbs to `< 2^28`
 //!     (`val(r) <= 2^448 - 1 < 2*p`) and performs one conditional subtraction of `p`.
 //!
@@ -111,11 +113,12 @@ pub const Fe = struct {
     /// in `[p, 2^448 - 1]`) are preserved bit-for-bit; any limb `>= 2^28` is
     /// folded modulo `p` so `< LIMB_BOUND` always holds.
     pub fn fromLimbs(limbs: [16]u32) Fe {
-        var acc: [16]u64 = undefined;
-        inline for (0..16) |i| {
-            acc[i] = limbs[i];
+        const a = zipPairs(limbs[0..8].*, limbs[8..16].*);
+        var acc: [8]Pair64 = undefined;
+        inline for (0..8) |m| {
+            acc[m] = a[m];
         }
-        return carryHop64(acc);
+        return carryPairs(acc);
     }
 
     /// Decodes a canonical 56-byte little-endian encoding of an element in
@@ -220,59 +223,78 @@ pub const Fe = struct {
         return zero.sub(self);
     }
 
-    /// Constant-time 2-level Karatsuba Goldilocks multiplication `(self * other) mod p`
-    /// using exclusively widening `u32 * u32 -> u64` products (144 muls, zero `u128`).
+    /// Constant-time Goldilocks multiplication `(self * other) mod p` using
+    /// exclusively widening `u32 * u32 -> u64` products (zero `u128`).
     ///
-    /// With `a = a0 + phi*a1`, `b = b0 + phi*b1`, `phi = 2^224`, `phi^2 = phi + 1 (mod p)`:
-    ///   P0 = a0 * b0,  P1 = a1 * b1,  P2 = (a0 + a1) * (b0 + b1).
-    /// Substituting `phi^2 = phi + 1` collapses outer Karatsuba to:
-    ///   a * b == (P0 + P1) + phi * (P2 - P0)  (mod p),
-    /// and each 8-limb product splits again into three 4-limb Karatsuba products.
-    /// Every difference is term-by-term non-negative and every accumulator is `< 2^63`.
+    /// Both operands are read as 8 limb pairs `A[i] = a_lo[i] + phi * a_hi[i]`
+    /// (`phi = 2^224`, see "Limb Pairs" below), and the product is the plain
+    /// schoolbook convolution over those pairs:
+    ///   prod[k] = sum_{i + j = k} A[i] * B[j]      (in `Z[phi]`, `phi^2 = phi + 1`),
+    /// which `reducePairs` folds back to 16 limbs `< LIMB_BOUND`.
+    ///
+    /// Bounds (limbs `< B = 2^28 + 256`): one pair product is `< 2 * B^2` in its low
+    /// lane and `< 3 * B^2` in its high lane; `prod[k]` sums at most 8 of them, and
+    /// after folding the largest accumulator is `< 38 * B^2 < 2^62` (see `reducePairs`).
     pub noinline fn mul(self: Fe, other: Fe) Fe {
-        const a0 = self.limbs[0..8].*;
-        const a1 = self.limbs[8..16].*;
-        const b0 = other.limbs[0..8].*;
-        const b1 = other.limbs[8..16].*;
+        const a_lo: Half = self.limbs[0..8].*;
+        const a_hi: Half = self.limbs[8..16].*;
+        const b_lo: Half = other.limbs[0..8].*;
+        const b_hi: Half = other.limbs[8..16].*;
 
-        var sa: [8]u32 = undefined;
-        var sb: [8]u32 = undefined;
+        const a = zipPairs(a_lo, a_hi);
+        const b = zipPairs(b_lo, b_hi);
+        // phi * B[j] = b_hi[j] + phi * (b_lo[j] + b_hi[j]);   b_lo[j] + b_hi[j] < 2^29 + 512.
+        const b_phi = zipPairs(b_hi, b_lo +% b_hi);
+
+        var prod: [15]Pair64 = @splat(@splat(0));
         inline for (0..8) |i| {
-            sa[i] = a0[i] +% a1[i]; // < 2^29 + 512
-            sb[i] = b0[i] +% b1[i]; // < 2^29 + 512
+            inline for (0..8) |j| {
+                prod[i + j] +%= mulPair(a[i], b[j], b_phi[j]);
+            }
         }
-
-        const p0 = mul8(a0, b0);
-        const p1 = mul8(a1, b1);
-        const p2 = mul8(sa, sb);
-        return recombineKaratsuba(p0, p1, p2);
+        return reducePairs(prod);
     }
 
     /// Constant-time multiplication `(self * k) mod p` by any `u32` scalar `k`.
     /// Each limb product `limbs[i] * k < (2^28 + 256) * 2^32 < 2^61`.
     pub inline fn mulSmall(self: Fe, k: u32) Fe {
-        var acc: [16]u64 = undefined;
-        inline for (0..16) |i| {
-            acc[i] = @as(u64, self.limbs[i]) *% @as(u64, k);
+        const a = zipPairs(self.limbs[0..8].*, self.limbs[8..16].*);
+        const k_wide: Pair64 = @splat(k);
+        var acc: [8]Pair64 = undefined;
+        inline for (0..8) |m| {
+            acc[m] = @as(Pair64, a[m]) *% k_wide;
         }
-        return carryHop64(acc);
+        return carryPairs(acc);
     }
 
-    /// Constant-time field squaring `(self^2) mod p` exploiting symmetry in the
-    /// three 8-limb Karatsuba sub-products (108 `u32 * u32 -> u64` multiplies).
+    /// Constant-time field squaring `(self^2) mod p`: the same pair convolution as
+    /// `mul`, with every cross term `A[i] * A[j]` (`i < j`) computed once and doubled
+    /// (36 pair products instead of 64).
+    ///
+    /// Doubled limbs satisfy `2 * limbs[i] < 2^29 + 512 < 2^32`, and `prod[k]` holds
+    /// exactly the same sums as `self.mul(self)`, so the bounds of `mul` apply unchanged.
     pub noinline fn sq(self: Fe) Fe {
-        const a0 = self.limbs[0..8].*;
-        const a1 = self.limbs[8..16].*;
+        return self.sqInlined();
+    }
 
-        var sa: [8]u32 = undefined;
+    /// Body of `sq`. `sqn` inlines it so that a chain of squarings keeps its running
+    /// value in registers instead of storing and reloading it around every call.
+    inline fn sqInlined(self: Fe) Fe {
+        const a_lo: Half = self.limbs[0..8].*;
+        const a_hi: Half = self.limbs[8..16].*;
+
+        const a = zipPairs(a_lo, a_hi);
+        const a_phi = zipPairs(a_hi, a_lo +% a_hi); // phi * A[j]
+        const a_twice = zipPairs(a_lo << @splat(1), a_hi << @splat(1)); // 2 * A[i]
+
+        var prod: [15]Pair64 = @splat(@splat(0));
         inline for (0..8) |i| {
-            sa[i] = a0[i] +% a1[i]; // < 2^29 + 512, so 2 * sa[i] < 2^30 + 1024 < 2^32
+            prod[2 * i] +%= mulPair(a[i], a[i], a_phi[i]);
+            inline for (i + 1..8) |j| {
+                prod[i + j] +%= mulPair(a_twice[i], a[j], a_phi[j]);
+            }
         }
-
-        const p0 = sq8(a0);
-        const p1 = sq8(a1);
-        const p2 = sq8(sa);
-        return recombineKaratsuba(p0, p1, p2);
+        return reducePairs(prod);
     }
 
     /// Computes `self^((p - 3) / 4) mod p`, used by RFC 9496 §5.2 `SQRT_RATIO_M1`.
@@ -308,11 +330,10 @@ pub const Fe = struct {
 
     /// Constant-time selection using a precomputed `0` / `0xFFFF_FFFF` mask.
     pub inline fn ctSelectMask(a: Fe, b: Fe, mask: u32) Fe {
-        var out: [16]u32 = undefined;
-        inline for (0..16) |i| {
-            out[i] = a.limbs[i] ^ (mask & (a.limbs[i] ^ b.limbs[i]));
-        }
-        return .{ .limbs = out };
+        const va: @Vector(16, u32) = a.limbs;
+        const vb: @Vector(16, u32) = b.limbs;
+        const m: @Vector(16, u32) = @splat(mask);
+        return .{ .limbs = va ^ (m & (va ^ vb)) };
     }
 
     /// Constant-time selection: returns `b` if `cond == 1`, `a` if `cond == 0`.
@@ -359,94 +380,83 @@ pub const Fe = struct {
         std.crypto.secureZero(u32, &self.limbs);
     }
 
-    /// Computes `self^(2^n) mod p` via `n` repeated squarings (4-way unrolled).
+    /// Computes `self^(2^n) mod p` via `n` repeated squarings.
     fn sqn(self: Fe, n: usize) Fe {
         var r = self;
-        var i: usize = 0;
-        while (i + 4 <= n) : (i += 4) {
-            r = r.sq().sq().sq().sq();
-        }
-        while (i < n) : (i += 1) {
-            r = r.sq();
+        for (0..n) |_| {
+            r = r.sqInlined();
         }
         return r;
     }
 };
 
-/// Schoolbook 4x4 limb product using exclusively `u32 * u32 -> u64` widens (16 muls).
-/// For inputs `< 2^31`, every entry is `< 4 * 2^62 = 2^64` (for `< 2^30 + 1024`, `< 2^62.1`).
-inline fn mul4(a: [4]u32, b: [4]u32) [7]u64 {
-    var prod: [7]u64 = @splat(0);
-    inline for (0..4) |i| {
-        const ai: u64 = a[i];
-        inline for (0..4) |j| {
-            prod[i + j] +%= ai *% @as(u64, b[j]);
-        }
-    }
-    return prod;
-}
+// ============================================================================
+// Limb Pairs: Arithmetic in Z[phi] / (phi^2 - phi - 1)
+// ============================================================================
+//
+// With `phi = 2^224`, a field element is a radix-2^28 number with 8 digits, where
+// digit `m` is the *limb pair*
+//   A[m] = limbs[m] + phi * limbs[m + 8],        val(a) = sum_{m=0}^{7} A[m] * 2^(28*m),
+// and `p = phi^2 - phi - 1` gives the single reduction rule `phi^2 = phi + 1`:
+//   phi * (lo + phi*hi)                   = hi + phi * (lo + hi)
+//   (x0 + phi*x1) * (y0 + phi*y1)         = (x0*y0 + x1*y1) + phi * (x0*y1 + x1*y0 + x1*y1).
+// Both rules only ever add, so no product term needs a subtraction or a
+// non-negativity argument.
+//
+// A pair is stored as a 2-lane vector (lane 0 = `lo`, lane 1 = `hi`). This is
+// portable Zig, not architecture-specific code: targets with SIMD (NEON, SSE2,
+// AVX2) evaluate both lanes of every `u32 * u32 -> u64` product in one
+// instruction, and targets without SIMD (e.g. Cortex-M4) compile the same source
+// to two scalar `u32 * u32 -> u64` products.
 
-/// Karatsuba 8x8 limb product built from three `mul4` sub-products (48 muls vs. 64).
-/// Since `sa[i] = a0[i] + a1[i]` and `sb[j] = b0[j] + b1[j]` are `< 2^30 + 1024`,
-/// `q2[k] - q0[k] - q1[k] >= 0` term-by-term with zero unsigned underflow.
-inline fn mul8(a: [8]u32, b: [8]u32) [15]u64 {
-    const a0 = a[0..4].*;
-    const a1 = a[4..8].*;
-    const b0 = b[0..4].*;
-    const b1 = b[4..8].*;
+/// One half of a field element: the 8 limbs `limbs[0..8]` or `limbs[8..16]`.
+const Half = @Vector(8, u32);
 
-    var sa: [4]u32 = undefined;
-    var sb: [4]u32 = undefined;
-    inline for (0..4) |i| {
-        sa[i] = a0[i] +% a1[i];
-        sb[i] = b0[i] +% b1[i];
-    }
+/// A limb pair `lo + phi * hi` with 32-bit lanes (operands) or 64-bit lanes
+/// (products and accumulators).
+const Pair32 = @Vector(2, u32);
+const Pair64 = @Vector(2, u64);
 
-    const q0 = mul4(a0, b0);
-    const q1 = mul4(a1, b1);
-    const q2 = mul4(sa, sb);
-
-    var out: [15]u64 = @splat(0);
-    inline for (0..7) |k| {
-        out[k] +%= q0[k];
-        out[k + 4] +%= q2[k] -% q0[k] -% q1[k];
-        out[k + 8] +%= q1[k];
+/// Pairs up two halves limb by limb: `out[m] = lo[m] + phi * hi[m]`.
+inline fn zipPairs(lo: Half, hi: Half) [8]Pair32 {
+    var out: [8]Pair32 = undefined;
+    inline for (0..8) |m| {
+        out[m] = .{ lo[m], hi[m] };
     }
     return out;
 }
 
-/// Unrolled symmetric 8-limb square using exclusively `u32 * u32 -> u64` widens (36 muls).
-/// Requires `a[i] < 2^31` (holds since `sa[i] < 2^29 + 512`, `2 * sa[i] < 2^30 + 1024`).
-inline fn sq8(a: [8]u32) [15]u64 {
-    var prod: [15]u64 = @splat(0);
-    inline for (0..8) |i| {
-        const ai = a[i];
-        prod[2 * i] +%= @as(u64, ai) *% @as(u64, ai);
-        const ai2: u32 = ai << 1;
-        inline for (i + 1..8) |j| {
-            prod[i + j] +%= @as(u64, ai2) *% @as(u64, a[j]);
-        }
-    }
-    return prod;
+/// Multiplies a pair by `phi`: `phi * (lo + phi*hi) = hi + phi * (lo + hi)`.
+inline fn mulPhi(v: Pair64) Pair64 {
+    return .{ v[1], v[0] +% v[1] };
 }
 
-/// Recombines Karatsuba Goldilocks sub-products `(P0, P1, P2)` using
-/// `phi^2 = phi + 1 (mod p)` and folds carries to `< LIMB_BOUND`.
+/// Widening pair product `x * y`, given `y_phi = phi * y`:
+///   (x0 + phi*x1) * y = x0 * y + x1 * (phi * y),
+/// i.e. four `u32 * u32 -> u64` products, two per lane:
+///   lane 0: x0*y0 + x1*y1,        lane 1: x0*y1 + x1*(y0 + y1).
+inline fn mulPair(x: Pair32, y: Pair32, y_phi: Pair32) Pair64 {
+    const x0: Pair64 = @splat(x[0]);
+    const x1: Pair64 = @splat(x[1]);
+    return x0 *% @as(Pair64, y) +% x1 *% @as(Pair64, y_phi);
+}
+
+/// Reduces the 15 pair coefficients of a product `sum_{k=0}^{14} prod[k] * 2^(28*k)`
+/// modulo `p` to a field element with limbs `< LIMB_BOUND`.
 ///
-/// Peak accumulator occurs at limb 8 (`m = 0`):
-///   `H1[0] + (L2[0] - L0[0]) + H2[0] <= 38 * (2^28 + 255)^2 < 39 * 2^56 < 2^62`.
-inline fn recombineKaratsuba(p0: [15]u64, p1: [15]u64, p2: [15]u64) Fe {
-    var acc: [16]u64 = undefined;
-
-    // Low half (limbs 0..7): L0 + L1 + (H2 - H0), with H[7] = 0.
+/// Since `2^(28*8) = phi`, coefficient `k = m + 8` folds into coefficient `m`
+/// multiplied by `phi`. Writing `B = 2^28 + 256` for the input limb bound, `prod[k]`
+/// sums `n = min(k, 14 - k) + 1` pair products, each `< 2*B^2` (lane 0) and
+/// `< 3*B^2` (lane 1), so after folding
+///   lane 0: (2*(m + 1) + 3*(7 - m)) * B^2 = (23 - m)   * B^2,
+///   lane 1: (3*(m + 1) + 5*(7 - m)) * B^2 = (38 - 2*m) * B^2 <= 38 * B^2 < 2^62.
+inline fn reducePairs(prod: [15]Pair64) Fe {
+    var acc: [8]Pair64 = undefined;
     inline for (0..7) |m| {
-        acc[m] = p0[m] +% p1[m] +% (p2[m + 8] -% p0[m + 8]);
-        acc[8 + m] = p1[m + 8] +% (p2[m] -% p0[m]) +% p2[m + 8];
+        acc[m] = prod[m] +% mulPhi(prod[m + 8]);
     }
-    acc[7] = p0[7] +% p1[7];
-    acc[15] = p2[7] -% p0[7];
-
-    return carryHop64(acc);
+    acc[7] = prod[7];
+    return carryPairs(acc);
 }
 
 /// Single-hop parallel carry fold on 16 `u32` limbs (each `< 2^30`, as produced
@@ -468,31 +478,36 @@ inline fn carryHop32(acc: [16]u32) Fe {
     return .{ .limbs = out };
 }
 
-/// Two-hop parallel carry fold on 16 `u64` accumulators (each `< 2^62`) modulo `p`:
-/// - Hop 1: `acc[i] >> 28 < 2^34` => `t[i] < 2^28 + 2*2^34 < 2^36`.
-/// - Hop 2: `t[i] >> 28 <= 128` (`<= 78` for `mul`/`sq`) => `out[i] <= 2^28 + 255 < LIMB_BOUND`.
-/// Preserves inputs already `< 2^28` bit-for-bit (`acc[i] >> 28 == 0`).
-inline fn carryHop64(acc: [16]u64) Fe {
-    var t: [16]u64 = undefined;
-    t[0] = (acc[0] & LIMB_MASK) +% (acc[15] >> LIMB_BITS);
-    inline for (1..8) |i| {
-        t[i] = (acc[i] & LIMB_MASK) +% (acc[i - 1] >> LIMB_BITS);
-    }
-    t[8] = (acc[8] & LIMB_MASK) +% (acc[7] >> LIMB_BITS) +% (acc[15] >> LIMB_BITS);
-    inline for (9..16) |i| {
-        t[i] = (acc[i] & LIMB_MASK) +% (acc[i - 1] >> LIMB_BITS);
-    }
+/// One parallel carry hop over 8 pair accumulators: every pair keeps its low 28
+/// bits and receives the carry of the pair below it. The carry out of pair 7 has
+/// weight `2^(28*8) = phi`, so it re-enters pair 0 multiplied by `phi`
+/// (limb 0 gains `carry[15]`, limb 8 gains `carry[7] + carry[15]`).
+inline fn carryHopPairs(acc: [8]Pair64) [8]Pair64 {
+    const mask: Pair64 = @splat(LIMB_MASK);
+    const shift: @Vector(2, u6) = @splat(LIMB_BITS);
 
-    var out: [16]u32 = undefined;
-    out[0] = @as(u32, @truncate(t[0] & LIMB_MASK)) +% @as(u32, @truncate(t[15] >> LIMB_BITS));
-    inline for (1..8) |i| {
-        out[i] = @as(u32, @truncate(t[i] & LIMB_MASK)) +% @as(u32, @truncate(t[i - 1] >> LIMB_BITS));
+    var out: [8]Pair64 = undefined;
+    out[0] = (acc[0] & mask) +% mulPhi(acc[7] >> shift);
+    inline for (1..8) |m| {
+        out[m] = (acc[m] & mask) +% (acc[m - 1] >> shift);
     }
-    out[8] = @as(u32, @truncate(t[8] & LIMB_MASK)) +% @as(u32, @truncate(t[7] >> LIMB_BITS)) +% @as(u32, @truncate(t[15] >> LIMB_BITS));
-    inline for (9..16) |i| {
-        out[i] = @as(u32, @truncate(t[i] & LIMB_MASK)) +% @as(u32, @truncate(t[i - 1] >> LIMB_BITS));
+    return out;
+}
+
+/// Two-hop parallel carry fold on 8 pair accumulators (each lane `< 2^62`) modulo `p`:
+/// - Hop 1: carries `< 2^34` => every lane `< 2^28 + 2*2^34 < 2^36`.
+/// - Hop 2: carries `<= 128` (`<= 41` for `mul`/`sq`) => limbs `<= 2^28 + 255 < LIMB_BOUND`.
+/// Preserves inputs already `< 2^28` bit-for-bit (all carries are `0`).
+inline fn carryPairs(acc: [8]Pair64) Fe {
+    const folded = carryHopPairs(carryHopPairs(acc));
+
+    var out: Fe = undefined;
+    inline for (0..8) |m| {
+        const limb_pair: Pair32 = @truncate(folded[m]);
+        out.limbs[m] = limb_pair[0];
+        out.limbs[m + 8] = limb_pair[1];
     }
-    return .{ .limbs = out };
+    return out;
 }
 
 /// Strictly normalizes 16 `u32` limbs (each `< LIMB_BOUND`) modulo `p` so every
@@ -698,6 +713,41 @@ test "carry-fold worst-case double-wrap boundary chains" {
     expected_sq[28] = 1;
     try std.testing.expectEqual(expected_sq, all_max.sq().toBytes());
     try std.testing.expectEqual(expected_sq, all_max.mul(all_max).toBytes());
+}
+
+test "mul, sq, and mulSmall at the maximal weakly-reduced limb bound" {
+    // Every limb at `LIMB_BOUND - 1` drives the pair accumulators of `mul`/`sq` to
+    // their documented peak (`38 * B^2 < 2^62`); an overflow anywhere would make
+    // the result differ from the same product computed on canonical limbs.
+    const max: Fe = .{ .limbs = @splat(LIMB_BOUND - 1) };
+    const max_canonical = max.reduce();
+    try expectNormalized(max_canonical);
+
+    const prod = max.mul(max);
+    try expectBounded(prod);
+    try std.testing.expect(prod.ctEql(max_canonical.mul(max_canonical)));
+
+    const square = max.sq();
+    try expectBounded(square);
+    try std.testing.expectEqual(prod.toBytes(), square.toBytes());
+
+    const mixed = max.mul(max_canonical);
+    try expectBounded(mixed);
+    try std.testing.expectEqual(prod.toBytes(), mixed.toBytes());
+    try std.testing.expectEqual(prod.toBytes(), max_canonical.mul(max).toBytes());
+
+    const scaled = max.mulSmall(0xFFFF_FFFF);
+    try expectBounded(scaled);
+    try std.testing.expect(scaled.ctEql(max_canonical.mul(Fe.fromU32(0xFFFF_FFFF))));
+
+    // `sq` and `mul` agree across a chain of squarings of weakly-reduced values.
+    var chained = max;
+    for (0..16) |_| {
+        const next = chained.sq();
+        try expectBounded(next);
+        try std.testing.expectEqual(chained.mul(chained).toBytes(), next.toBytes());
+        chained = next.add(max); // re-inflate limbs above 2^28 for the next round
+    }
 }
 
 test "algebraic laws and reference arithmetic vectors" {

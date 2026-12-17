@@ -7,9 +7,9 @@ A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-
 
 Designed for security-critical systems and bare-metal embedded targets:
 
-- **Small & auditable**: 1,338 non-comment lines of production Zig across 6 focused files (plus 101 non-comment lines in `include/decaf448.h`) — readable end-to-end by a single human reviewer in one sitting.
+- **Small & auditable**: 1,285 non-comment lines of production Zig across 6 focused files (plus 101 non-comment lines in `include/decaf448.h`) — readable end-to-end by a single human reviewer in one sitting.
 - **Zero `libc`, zero allocator**: Pure freestanding Zig (`Zig 0.17.1`), fixed stack footprint, no OS syscalls, no heap allocation, no external dependencies.
-- **Unified 32-bit limb arithmetic**: Uses radix-$2^{28}$ `[16]u32` limbs for $\mathbb{F}_p$ (2-level Karatsuba + parallel single/two-hop carry folding) and radix-$2^{32}$ `[14]u32` limbs for $\mathbb{Z}_\ell$, restricting all wide products to `u32 * u32 -> u64` (zero `u128` software helpers on 32-bit MCUs, one single code path to audit).
+- **Unified 32-bit limb arithmetic**: Uses radix-$2^{28}$ `[16]u32` limbs for $\mathbb{F}_p$ (schoolbook product over 8 limb pairs in $\mathbb{Z}[\phi]/(\phi^2 - \phi - 1)$ with $\phi = 2^{224}$, written as portable 2-lane vectors, + parallel single/two-hop carry folding) and radix-$2^{32}$ `[14]u32` limbs for $\mathbb{Z}_\ell$, restricting all wide products to `u32 * u32 -> u64` (zero `u128` software helpers on 32-bit MCUs, one single code path to audit; SIMD-capable CPUs evaluate two products per instruction from the same source).
 - **Constant-time secret operations**: Signed 4-bit fixed-window scalar multiplication (`scalarMul` over an 8-entry stack table; `scalarMulBase` over a `comptime`-derived `Z = 1` radix-$2^{56}$ generator table) with unconditional linear constant-time table scans, volatile-barriered masks, zero division/modulo instructions, and `defer` zeroization of secret temporaries.
 - **Hash- and protocol-agnostic core**: Exposes scalar arithmetic (including RFC 9496 §5.4 112-byte wide reduction), Decaf448 group operations, key validation/derivation, and homomorphic additive key tweaking. Higher-level protocols (Schnorr, BIP-32, VRF, etc.) belong in separate libraries layered on top.
 
@@ -38,14 +38,14 @@ src/scalar.zig ─┴───────────────────�
 
 | File | Prod Lines | Prod SLOC* | Purpose |
 | --- | ---: | ---: | --- |
-| `src/field.zig` | 526 | 333 | Goldilocks field $\mathbb{F}_p$ (`[16]u32`, 2-level Karatsuba `mul`/`sq`, parallel `carryHop32`/`64`, `powP34`) |
+| `src/field.zig` | 553 | 308 | Goldilocks field $\mathbb{F}_p$ (`[16]u32`, limb-pair schoolbook `mul`/`sq`, parallel `carryHop32`/`carryPairs`, `powP34`) |
 | `src/scalar.zig` | 351 | 219 | Scalar field $\mathbb{Z}_\ell$ (`[14]u32`, unrolled 3-round 28-limb Solinas reduction) |
-| `src/decaf448.zig` | 643 | 431 | Complete Edwards448 ops, signed 4-bit CT `scalarMul`, `comptime` `BASE_TABLE` `scalarMulBase`, RFC 9496 `Element` |
+| `src/decaf448.zig` | 638 | 403 | Complete Edwards448 ops, signed 4-bit CT `scalarMul`, `comptime` `BASE_TABLE` `scalarMulBase`, RFC 9496 `Element` |
 | `src/keys.zig` | 121 | 48 | `SecretKey` / `PublicKey` validation, `derivePublicKey`, `tweakAddSecret`/`Public` |
 | `src/root.zig` | 57 | 16 | Pure-Zig public module re-exports + `zeroize` (zero C `export fn` symbols) |
 | `src/c_api.zig` | 461 | 291 | 21 `callconv(.c)` exports, ABI assertions, null & aliasing guards, wiping |
 | `include/decaf448.h` | 347 | 101 | Standalone freestanding C99/C11/C++ header (`<stddef.h>`, `<stdint.h>` only) |
-| **Total (`src/*.zig`)** | **2,159** | **1,338** | *(Plus 2,824 lines of inline unit, RFC 9496 vector, ABI, and taint tests)* |
+| **Total (`src/*.zig`)** | **2,181** | **1,285** | *(Plus 2,847 lines of inline unit, RFC 9496 vector, ABI, and taint tests)* |
 
 *\*Non-comment, non-blank production source lines (excluding inline `test` sections).*
 
@@ -62,7 +62,7 @@ zig build -Doptimize=ReleaseFast
 #   zig-out/lib/libdecaf448.a
 #   zig-out/include/decaf448.h
 
-# Run all 45 tests (core math, RFC 9496 Appendix B.1/B.2 vectors,
+# Run all 46 tests (core math, RFC 9496 Appendix B.1/B.2 vectors,
 # key/tweak homomorphism, C header parity, aliasing/null guards, taint tests)
 zig build test
 zig build test -Doptimize=ReleaseSafe
@@ -74,6 +74,11 @@ zig build bench -Doptimize=ReleaseFast
 # Verify freestanding 32-bit MCU cross-compilation (ARM Cortex-M4, zero libc)
 zig build check-embedded -Doptimize=ReleaseFast
 zig build check-embedded -Doptimize=ReleaseSmall
+
+# Trace-check constant-time execution of the compiled library under QEMU
+# (Cortex-M4, AArch64, x86-64, RISC-V in several optimize modes; needs QEMU,
+# see tools/ct-trace/README.md)
+zig build ct-check
 ```
 
 ---
@@ -225,15 +230,15 @@ Median latencies across 7 trials on Apple Silicon (`aarch64-macos`), verifying e
 
 | Operation | `decaf448.zig` | `decaf448 (Gig)` | `libdecaf (C)` | `ed448-goldilocks` | `ed448-goldilocks+` | `cx448` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scalar_mul` (56B) | 198.5 ns | **162.7 ns** | 953.6 ns | 322.2 ns | 616.0 ns | 6.40 us |
-| `scalar_reduce_wide` (112B) | 105.3 ns | **88.8 ns** | 490.4 ns | 427.2 ns | 1.19 us | 12.82 us |
-| `element_decode` (56B) | 12.76 us | 14.67 us | **6.42 us** | 8.22 us | 28.37 us | 24.75 us |
-| `element_add` (dec+add+enc) | 38.88 us | 44.37 us | **19.29 us** | 24.96 us | 85.34 us | 72.30 us |
-| `scalarmul_base` / keygen | 67.34 us | 80.27 us | **23.04 us** | 232.88 us | 572.41 us | 512.65 us |
-| `scalarmul_var` / ECDH | 200.51 us | 225.99 us | **78.55 us** | 241.64 us | 598.39 us | 535.95 us |
-| `pubkey_tweak_add` | 82.92 us | 96.28 us | **29.64 us** | 242.27 us | 597.38 us | 536.48 us |
+| `scalar_mul` (56B) | 189.2 ns | **160.9 ns** | 947.1 ns | 317.0 ns | 621.9 ns | 6.74 us |
+| `scalar_reduce_wide` (112B) | 109.8 ns | **94.5 ns** | 508.9 ns | 427.0 ns | 1.22 us | 13.45 us |
+| `element_decode` (56B) | 7.97 us | 15.29 us | **6.41 us** | 8.22 us | 29.28 us | 24.00 us |
+| `element_add` (dec+add+enc) | 24.24 us | 46.36 us | **19.26 us** | 24.91 us | 88.04 us | 72.12 us |
+| `scalarmul_base` / keygen | 34.25 us | 83.08 us | **23.08 us** | 232.43 us | 538.91 us | 512.53 us |
+| `scalarmul_var` / ECDH | 95.67 us | 229.29 us | **78.51 us** | 241.43 us | 608.92 us | 536.08 us |
+| `pubkey_tweak_add` | 42.56 us | 99.18 us | **29.61 us** | 241.93 us | 561.80 us | 537.30 us |
 
-Both `decaf448.zig` and `decaf448 (Gig)` use a single portable 32-bit `u32 * u32 -> u64` limb engine (zero `u128`, zero assembly) so identical code runs on 32-bit ARM Cortex-M4 MCUs and 64-bit hosts, whereas `libdecaf` (`arch_ref64`) and `ed448-goldilocks` (`fiat_u64_backend`) use 64-bit `__uint128_t` limbs. Even with strictly 32-bit limbs, `decaf448.zig` and `decaf448 (Gig)` lead all implementations on $\mathbb{Z}_\ell$ scalar ops (4.8x–5.9x faster than `libdecaf`) and outperform all three Rust crates on `scalarmul_base` (3x–8.5x faster), `scalarmul_var`, and `pubkey_tweak_add`. See [`bench/README.md`](bench/README.md) for methodology and before/after optimization breakdowns.
+Both `decaf448.zig` and `decaf448 (Gig)` use a single portable 32-bit `u32 * u32 -> u64` limb engine (zero `u128`, zero assembly) so identical code runs on 32-bit ARM Cortex-M4 MCUs and 64-bit hosts, whereas `libdecaf` (`arch_ref64`) and `ed448-goldilocks` (`fiat_u64_backend`) use 64-bit `__uint128_t` limbs. `decaf448.zig` writes its field products over 2-lane limb pairs, which SIMD-capable hosts (NEON here; SSE2/AVX2 on x86-64) evaluate two products per instruction: with strictly 32-bit limbs it is within 1.2x–1.5x of `libdecaf` on group operations and faster than all three Rust crates on every row. `decaf448 (Gig)` compiles through Gig's C backend, which lowers vectors to scalar loops, so it keeps the scalar 2-level Karatsuba field product. Both lead all implementations on $\mathbb{Z}_\ell$ scalar ops (4.6x–5.9x faster than `libdecaf`) and outperform all three Rust crates on `scalarmul_base` (Zig 6.8x–16x, Gig 2.8x–6.5x faster), `scalarmul_var`, and `pubkey_tweak_add`. See [`bench/README.md`](bench/README.md) for methodology and before/after optimization breakdowns.
 
 ---
 
@@ -286,21 +291,22 @@ print("INVSQRT_MINUS_D:", [hex((invsqrt_md >> (28*i)) & 0x0fffffff) for i in ran
 EOF
 ```
 
-#### Phase 2 — Goldilocks Field Arithmetic: `src/field.zig` (lines 1–526, 333 SLOC)
+#### Phase 2 — Goldilocks Field Arithmetic: `src/field.zig` (lines 1–553, 308 SLOC)
 
 Check these six high-risk areas by hand:
 
 1. **Limb-bound invariant ($0 \le \text{limbs}[i] < \text{LIMB\_BOUND} = 2^{28} + 256$)**: Verify that every arithmetic operation (`fromLimbs`, `add`, `sub`, `neg`, `mul`, `mulSmall`, `sq`, `ctSelect`) outputs limbs strictly $< 2^{28} + 256$, while canonical constructors/reducers (`fromU32`, `fromBytesCanonical`, `reduce`, `ctAbs`) output limbs strictly $< 2^{28}$.
 2. **Subtraction bias (`sub`)**: Confirm `a[i] +% TWO_P_LIMBS[i] -% b[i]` can never underflow `u32` (minimum is $0 + (2^{29}-4) - (2^{28}+255) = 2^{28}-259 > 0$) and stays $< 2^{30}$ (maximum is $3 \cdot 2^{28} + 253$), and that `TWO_P_LIMBS` represents $2p \equiv 0 \pmod p$.
-3. **2-level Karatsuba Goldilocks identity & bounds (`mul4`, `mul8`, `mul`, `sq`, `recombineKaratsuba`)**:
-   - Verify the outer identity using $\phi = 2^{224}$ and $\phi^2 \equiv \phi + 1 \pmod p$:
-     $$(a_0 + \phi a_1)(b_0 + \phi b_1) \equiv (P_0 + P_1) + \phi(P_2 - P_0) \pmod p$$
-     and the inner 8-limb Karatsuba split `mul8` over three 4×4 schoolbook `mul4` products (144 total `u32 * u32 -> u64` multiplies).
-   - Verify **no unsigned underflow** in `q2[k] - q0[k] - q1[k]` (`mul8`) or `p2[k] - p0[k]` (`recombineKaratsuba`): since limb sums are term-by-term non-negative, both differences are $\ge 0$ at every index.
-   - Verify **no `u32`/`u64` overflow**: inner Karatsuba sums are $< 4(2^{28}+256) < 2^{31}$, `mul4` entries are $< 4 \cdot 2^{61} < 2^{63}$, `recombineKaratsuba` peak at limb 8 (`m = 0`) is $< 39 \cdot 2^{56} < 2^{62}$, and `sq8` doubling `ai << 1` stays $< 2^{30} + 1024 < 2^{32}$.
-4. **Parallel & strict carry-folding proofs (`carryHop32`, `carryHop64`, `carryFold32`)**:
+3. **Limb-pair schoolbook product & bounds (`zipPairs`, `mulPhi`, `mulPair`, `mul`, `sq`, `reducePairs`)**:
+   - Verify the two pair identities for $\phi = 2^{224}$ and $\phi^2 \equiv \phi + 1 \pmod p$, where a limb pair is `limbs[m] + phi * limbs[m + 8]`: `mulPhi` computes $\phi\,(x_0 + \phi x_1) = x_1 + \phi\,(x_0 + x_1)$, and `mulPair` computes
+     $$(x_0 + \phi x_1)(y_0 + \phi y_1) \equiv (x_0 y_0 + x_1 y_1) + \phi\,\bigl(x_0 y_1 + x_1 (y_0 + y_1)\bigr) \pmod p$$
+     as four `u32 * u32 -> u64` products (two per vector lane).
+   - Verify `mul` accumulates `prod[i + j] += A[i] * B[j]` over all 64 index pairs, that `sq` accumulates the 8 diagonal terms plus each cross term `i < j` once with the doubled operand `2 * A[i]`, and that `reducePairs` folds coefficient `m + 8` into coefficient `m` through `mulPhi` (because $2^{28 \cdot 8} = \phi$).
+   - Verify there is **no subtraction** anywhere in the product (every term is added, so there is no underflow case to argue) and **no `u32`/`u64` overflow**: with $B = 2^{28}+256$, the sums `lo + hi` and the doubled limbs are $< 2B < 2^{32}$, one pair product is $< 2B^2$ (lane 0) and $< 3B^2$ (lane 1), and the folded accumulators are at most $(23 - m)B^2$ and $(38 - 2m)B^2 \le 38B^2 < 2^{62}$.
+   - Confirm `Pair32`/`Pair64`/`Half` are plain `@Vector` types with no intrinsics and no target checks: a target without SIMD compiles the same lines to scalar `u32 * u32 -> u64` multiplies.
+4. **Parallel & strict carry-folding proofs (`carryHop32`, `carryHopPairs`/`carryPairs`, `carryFold32`)**:
    - In `carryHop32` (`add`/`sub`), `acc[i] >> 28 <= 3`, so simultaneous single-hop wrap (`acc[15] >> 28` into limbs 0 and 8) yields $\le (2^{28}-1) + 6 < \text{LIMB\_BOUND}$.
-   - In `carryHop64` (`mul`/`sq`/`mulSmall`), Hop 1 bounds `t[i] < 2^{36}` and Hop 2 bounds `t[i] >> 28 <= 128`, yielding $\le (2^{28}-1) + 256$ (`<= 2^{28} + 155` for `mul`/`sq`).
+   - In `carryPairs` (`mul`/`sq`/`mulSmall`/`fromLimbs`), verify the carry out of pair 7 re-enters pair 0 through `mulPhi` (limb 0 gains `carry[15]`, limb 8 gains `carry[7] + carry[15]`), that Hop 1 bounds every lane $< 2^{36}$, and that Hop 2 carries are `<= 128` (`<= 41` for `mul`/`sq`), yielding $\le (2^{28}-1) + 256$ (`<= 2^{28} + 44` for `mul`/`sq`).
    - In `carryFold32` (`reduce`), trace Pass 1 (`c1 <= 1`), Pass 2 (`c2 <= 1`, forcing `t[8] <= 1` when `c2 == 1`), and final fold (`<= 3 < 2^{28}`) so every limb is strictly $< 2^{28}$ prior to subtracting `P_LIMBS`.
 5. **Canonical reduction & parsing (`reduce`, `fromBytesCanonical`, `toBytes`)**:
    - Verify 8 × 7-byte = 56-byte little-endian bit packing/unpacking has no off-by-one shifts or overlapping masks.
@@ -324,21 +330,21 @@ Check these five invariants by hand:
    - Finalization: Confirm two calls to `condSubL` strictly map $[0, 2\ell - 1]$ into $[0, \ell - 1]$ (in fact $X_3 < 2\ell$ implies one suffices; the second provides margin against off-by-one boundary errors).
 5. **Secret wiping**: Verify `defer wipe(...)` clears `diff`, `prod`, `wide`, `hi1`, `r1`, `hi2`, `r2` on every path, and `fromBytesCanonical` wipes `limbs` on rejection.
 
-#### Phase 4 — Curve & RFC 9496 Decaf448 Group: `src/decaf448.zig` (lines 1–643, 431 SLOC)
+#### Phase 4 — Curve & RFC 9496 Decaf448 Group: `src/decaf448.zig` (lines 1–638, 403 SLOC)
 
 Compare every formula line-for-line against RFC 9496:
 
 1. **`sqrtRatioM1` (RFC 9496 §5.2)**: Check `r = u * (u*v)^((p-3)/4)`, `check = v * r^2`, `was_square = CT_EQ(check, u)`, and `root = CT_ABS(r)` across all four §5.2 edge cases ($u/v$ square, $u = 0$, $v = 0 \land u \ne 0$, $u/v$ non-square).
-2. **Complete Edwards448 formulas (`Point.add`, `addCached`, `addAffine`, `ProjPoint.dbl`, `Point.neg`)**:
+2. **Complete Edwards448 formulas (`Point.addFormula` behind `add`/`addCached`/`addAffine`, `ProjPoint.dbl`, `Completed`, `Point.neg`)**:
    - Curve is `edwards448`: $x^2 + y^2 = 1 + d x^2 y^2$ with $a = +1$ (square) and $d = -39081$ (non-square in $\mathbb{F}_p$), so the unified addition and doubling formulas are **complete** (zero exceptional cases, including identity, $P + P$, and $P + (-P)$).
    - Check signs carefully: $C = d \cdot T_1 T_2 = -39081 \cdot T_1 T_2$, so with `k = 39081 * T1 * T2 = -C` (`kt = 39081 * T2` in `CachedPoint`/`AffinePoint`, `Z2 = 1` in `AffinePoint`), verify `f = d + k` ($D - C$), `g = d - k` ($D + C$), and `h = b - a` ($B - a A$ for $a = +1$).
-   - Verify `Point.dbl4` performs 3 projective doublings (`ProjPoint.dbl`, skipping dead `T`) followed by `ProjPoint.dblExt` to restore `T = E * H`.
+   - Verify `Completed` finishes every addition and doubling as `X3 = E * F`, `Y3 = G * H`, `Z3 = F * G` (`toProj`) plus `T3 = E * H` (`toPoint`), that `ProjPoint.dbl4` finishes its first 3 doublings with `toProj` and the last with `toPoint`, and that `toProj` is only applied to results whose next use is a doubling (inside `dbl4` and in the `scalarMul` window loop), since doubling never reads `T`.
 3. **RFC 9496 §5.3.1 `decode`**: Verify all three rejection conditions — non-canonical field encoding ($\ge p$), negative field element (`bytes[0] & 1 != 0` on canonical $[0, p-1]$), and non-square (`!res.was_square`) — and check the sign in `u_2 = u_1^2 - 4 d s^2 = u_1^2 + 4 \cdot 39081 \cdot s^2`.
 4. **RFC 9496 §5.3.2 `encode` & §5.3.3 `eql`**: Verify `u_1`, `invsqrt`, `ratio`, `u_2`, `s`, and `X1 * Y2 == Y1 * X2` verbatim against RFC 9496, including `ctAbs` placements. Verify `encode` is independent of projective scaling and 2-torsion representative.
-5. **RFC 9496 §6 encapsulation**: Verify `Point`, `ProjPoint`, `CachedPoint`, and `AffinePoint` are module-private and `Element` leaks no raw coordinates.
+5. **RFC 9496 §6 encapsulation**: Verify `Point`, `ProjPoint`, `Completed`, `CachedPoint`, and `AffinePoint` are module-private and `Element` leaks no raw coordinates.
 6. **Signed 4-bit constant-time `scalarMul` & `scalarMulBase`**:
    - Verify `recodeSigned4` recodes any canonical scalar $< \ell < 2^{446}$ into 112 digits $d_k \in [-8, 7]$ with exact final `carry == 0` (since top nibble $k = 111$ has bits $444..447 \le 3$, so $\text{sum} \le 4 < 8$).
-   - Verify `selectCached8` and `selectAffine8` pass `|d_k|` through `ctBarrierU32` and unconditionally scan all 8 table entries (`1..8`) on every window, followed by constant-time `condNeg(sign)` — zero secret-dependent memory addresses or branches.
+   - Verify `selectCached8` and `selectAffine8` pass `|d_k|` through `ctBarrierU32`, unconditionally scan all 8 table entries (`1..8`) on every window, and take every per-entry mask from `ctEqMask`, whose result also passes through the volatile barrier, followed by constant-time `condNeg(sign)` — zero secret-dependent memory addresses or branches. The barrier on the mask itself is load-bearing: when the compiler can see that a mask is all-zeros / all-ones it may lower `sel ^ (mask & (sel ^ table[j]))` to a conditional copy, i.e. to branches or address selection on the secret digit (observed with LLVM on x86-64, RISC-V, and several AArch64 tunings).
    - Verify `BASE_TABLE` is derived purely at `comptime` from `Element.generator` (`BASE_TABLE[b][j-1] = j * 2^(56*b) * G`) and batch-normalized to $Z = 1$, and that `digits` and `sel` are wiped via `defer`.
 
 #### Phase 5 — Keys, Additive Tweaking & Pure-Zig Boundary: `src/keys.zig` (121 lines, 48 SLOC) & `src/root.zig` (57 lines, 16 SLOC)
@@ -391,11 +397,13 @@ llvm-objdump -d zig-out/lib/libdecaf448.a > /tmp/decaf448.asm
 Inspect the lowered machine code of `decaf448_pubkey_from_seckey`, `decaf448_element_scalarmul`, `decaf448_element_scalarmul_base`, `decaf448_seckey_tweak_add`, and `decaf448_scalar_mul`:
 - **No secret-dependent conditional branches** inside `scalarMul`, `Point.add`/`dbl`/`ctSelect`, `Fe.mul`/`sq`/`reduce`/`ctSelect`, `Scalar.add`/`sub`/`mul`/`reduce28Limbs` (only loop counter branches and top-level public validation/null checks).
 - **Confirm the volatile barrier in `ctMask` works**: Check that `ctSelect` lowers to bitwise mask arithmetic (`and`/`eor`/`orr` or `csel`) rather than conditional jumps.
+- **Check the table scans on your exact target and flags**: inside `scalarMul` and `scalarMulBase` the only conditional branches must be loop tests on public counters, and no load address may depend on a digit. Whether a compiler keeps a masked scan branch-free depends on the target, CPU tuning, and optimize mode, so re-check every configuration you ship. `zig build ct-check` automates this: it executes the secret-dependent functions with many different secrets under a QEMU instruction tracer and requires identical instruction-address and memory-address sequences (add your configuration to `ct_matrix` in `build.zig`).
 - **No integer division instructions** (`div`, `idiv`, `udiv`, `sdiv`).
-- **Verify target MCU hardware timing**: The library uses `u32 * u32 -> u64` (`UMULL`/`UMLAL` on ARM). Verify your specific microcontroller core executes 32×32→64 multiplies in constant time (e.g., ARM Cortex-M4/M7/M33 do; some Cortex-M3 cores have data-dependent early-termination `UMULL` latency).
+- **Verify target MCU hardware timing**: The library uses `u32 * u32 -> u64` (`UMULL`/`UMLAL` on ARM; on SIMD targets the field products lower to vector widening multiplies such as NEON `UMULL`/`UMLAL` or x86 `PMULUDQ`). Verify your specific microcontroller core executes 32×32→64 multiplies in constant time (e.g., ARM Cortex-M4/M7/M33 do; some Cortex-M3 cores have data-dependent early-termination `UMULL` latency).
 
 #### C. Dynamic Constant-Time Taint & Timing Tests
 
+- **Executed-trace check**: `zig build ct-check` runs every secret-dependent C API function bare-metal under QEMU on Cortex-M4, AArch64, x86-64 and RISC-V builds, with 24 secrets per operation, and fails if any two secrets produce different instruction or memory-access traces; `-Dct-diff=<a>,<b>` reports the first divergence. It covers control flow and memory access patterns, not operand-dependent instruction latency (see [`tools/ct-trace/README.md`](tools/ct-trace/README.md)).
 - **Valgrind / `ctgrind` taint check**: Every module includes tests wrapping secret inputs with `std.crypto.timing_safe.classify` and `declassify` (which emit Valgrind memcheck client requests). On a Valgrind-supported platform (e.g. Linux x86_64/aarch64), build the release test binary with `-fvalgrind` and run it under Valgrind to confirm zero `"Conditional jump or move depends on uninitialised value(s)"` errors on secret paths:
   ```sh
   zig test -fvalgrind -OReleaseFast --test-no-exec -femit-bin=/tmp/decaf448-test src/root.zig

@@ -22,9 +22,10 @@
 //!   (`recodeSigned4`, `d_k in [-8, 7]`) with unconditional linear constant-time
 //!   scans across all 8 table entries (`ctBarrierU32`, zero secret-dependent
 //!   branches or secret-indexed memory lookups) and `tail return` `O(1)` stack:
-//!   * `scalarMul`: 8-entry `CachedPoint` table (`111 * 4` doublings + `111` adds).
+//!   * `scalarMul`: 8-entry `CachedPoint` table (`111 * 4` doublings + `112` adds
+//!     of `8M`, which skip the `T` coordinate that the following doublings never read).
 //!   * `scalarMulBase`: `comptime`-derived `[8][8]AffinePoint` radix-2^56 comb
-//!     table normalized to `Z = 1` (`13 * 4 = 52` doublings + `112` `7M` mixed adds).
+//!     table normalized to `Z = 1` (`13 * 4 = 52` doublings + `112` `8M` mixed adds).
 //! - `scalarMulIo` / `scalarMulBaseIo` cooperatively yield and check cancellation
 //!   via `std.Io` at 6 fixed public window checkpoints, enabling smooth stackful
 //!   fiber interleaving and structured cancellation without `async` function
@@ -108,76 +109,47 @@ const Point = struct {
         .t = Fe.zero,
     };
 
-    /// Complete unified addition on `edwards448` (`a = +1`, `d = -39081`).
+    /// Complete unified addition on `edwards448` (`a = +1`, `d = -39081`):
+    /// `9M` + 1 small-constant mul.
     fn add(self: Point, other: Point) Point {
-        const a = self.x.mul(other.x);
-        const b = self.y.mul(other.y);
-        // C = d * T1 * T2 = -39081 * T1 * T2, so K = -C = 39081 * T1 * T2.
-        const k = self.t.mul(other.t).mulSmall(D_ABS);
-        const d = self.z.mul(other.z);
-        const ab = a.add(b);
-        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(ab);
-        const f = d.add(k); // D - C
-        const g = d.sub(k); // D + C
-        const h = b.sub(a); // B - a * A, with a = +1
-        return .{
-            .x = e.mul(f),
-            .y = g.mul(h),
-            .z = f.mul(g),
-            .t = e.mul(h),
-        };
+        return self.addCached(CachedPoint.fromPoint(other)).toPoint();
     }
 
     /// Complete unified addition with a `CachedPoint` whose `kt = D_ABS * T2`
-    /// has already been pre-multiplied (`8M`, zero `mulSmall`).
-    inline fn addCached(self: Point, other: CachedPoint) Point {
-        const a = self.x.mul(other.x);
-        const b = self.y.mul(other.y);
-        const k = self.t.mul(other.kt);
-        const d = self.z.mul(other.z);
-        const ab = a.add(b);
-        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(ab);
-        const f = d.add(k);
-        const g = d.sub(k);
-        const h = b.sub(a);
-        return .{
-            .x = e.mul(f),
-            .y = g.mul(h),
-            .z = f.mul(g),
-            .t = e.mul(h),
-        };
+    /// has already been pre-multiplied (`5M`, plus `3M`/`4M` to finish).
+    inline fn addCached(self: Point, other: CachedPoint) Completed {
+        return self.addFormula(other.x, other.y, other.kt, self.z.mul(other.z));
     }
 
-    /// Complete unified mixed addition with an `AffinePoint` (`Z2 = 1`, `7M`).
-    inline fn addAffine(self: Point, other: AffinePoint) Point {
-        const a = self.x.mul(other.x);
-        const b = self.y.mul(other.y);
-        const k = self.t.mul(other.kt);
-        const d = self.z;
-        const ab = a.add(b);
-        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(ab);
-        const f = d.add(k);
-        const g = d.sub(k);
-        const h = b.sub(a);
+    /// Complete unified mixed addition with an `AffinePoint` (`Z2 = 1`,
+    /// `kt = D_ABS * x2 * y2`): `4M`, plus `3M`/`4M` to finish.
+    inline fn addAffine(self: Point, other: AffinePoint) Completed {
+        return self.addFormula(other.x, other.y, other.kt, self.z);
+    }
+
+    /// Shared body of the complete unified addition `(X1, Y1, Z1, T1) + (X2, Y2, Z2, T2)`,
+    /// given `x2 = X2`, `y2 = Y2`, `kt2 = D_ABS * T2`, and `d = Z1 * Z2`.
+    inline fn addFormula(self: Point, x2: Fe, y2: Fe, kt2: Fe, d: Fe) Completed {
+        const a = self.x.mul(x2);
+        const b = self.y.mul(y2);
+        // C = d * T1 * T2 = -39081 * T1 * T2, so K = -C = 39081 * T1 * T2.
+        const k = self.t.mul(kt2);
         return .{
-            .x = e.mul(f),
-            .y = g.mul(h),
-            .z = f.mul(g),
-            .t = e.mul(h),
+            .e = self.x.add(self.y).mul(x2.add(y2)).sub(a.add(b)),
+            .f = d.add(k), // D - C
+            .g = d.sub(k), // D + C
+            .h = b.sub(a), // B - a * A, with a = +1
         };
     }
 
     /// Complete dedicated doubling on `edwards448` (`a = +1`, `4M + 4S`).
     fn dbl(self: Point) Point {
-        const p: ProjPoint = .{ .x = self.x, .y = self.y, .z = self.z };
-        return p.dblExt();
+        return self.toProj().dbl().toPoint();
     }
 
-    /// Computes `16 * self` via 3 projective doublings (`3M + 4S`, skipping the
-    /// unused `T` coordinate) followed by 1 extended doubling (`4M + 4S`).
-    inline fn dbl4(self: Point) Point {
-        const p0: ProjPoint = .{ .x = self.x, .y = self.y, .z = self.z };
-        return p0.dbl().dbl().dbl().dblExt();
+    /// Drops the `T` coordinate, which doubling does not consume.
+    inline fn toProj(self: Point) ProjPoint {
+        return .{ .x = self.x, .y = self.y, .z = self.z };
     }
 
     /// Additive inverse `-(X, Y, Z, T) = (-X, Y, Z, -T)` on `edwards448`.
@@ -202,42 +174,61 @@ const Point = struct {
     }
 };
 
-/// Projective point `(X, Y, Z)` on `edwards448` used for consecutive doublings.
+/// Projective point `(X, Y, Z)` on `edwards448` used for consecutive doublings
+/// where `T = X * Y / Z` is not consumed until the final step.
 const ProjPoint = struct {
     x: Fe,
     y: Fe,
     z: Fe,
 
-    inline fn dbl(self: ProjPoint) ProjPoint {
+    /// Complete doubling (`4S`, plus `3M`/`4M` to finish).
+    inline fn dbl(self: ProjPoint) Completed {
         const a = self.x.sq();
         const b = self.y.sq();
         const zz = self.z.sq();
-        const c = zz.add(zz);
+        const c = zz.add(zz); // 2 * Z1^2
         const g = a.add(b);
-        const e = self.x.add(self.y).sq().sub(g);
-        const f = g.sub(c);
-        const h = a.sub(b);
         return .{
-            .x = e.mul(f),
-            .y = g.mul(h),
-            .z = f.mul(g),
+            .e = self.x.add(self.y).sq().sub(g),
+            .f = g.sub(c),
+            .g = g,
+            .h = a.sub(b),
         };
     }
 
-    inline fn dblExt(self: ProjPoint) Point {
-        const a = self.x.sq();
-        const b = self.y.sq();
-        const zz = self.z.sq();
-        const c = zz.add(zz);
-        const g = a.add(b);
-        const e = self.x.add(self.y).sq().sub(g);
-        const f = g.sub(c);
-        const h = a.sub(b);
+    /// Computes `16 * self` via 3 doublings finished in projective form (`3M + 4S`
+    /// each, skipping the unused `T` coordinate) and 1 finished in extended form
+    /// (`4M + 4S`). Total cost: `13M + 16S`.
+    inline fn dbl4(self: ProjPoint) Point {
+        return self.dbl().toProj().dbl().toProj().dbl().toProj().dbl().toPoint();
+    }
+};
+
+/// Result of an addition or doubling before its final products, in "completed"
+/// form `(E, F, G, H)`:
+///   X3 = E * F,   Y3 = G * H,   Z3 = F * G,   T3 = E * H.
+/// A result that is only doubled next is finished with `toProj` (`3M`), which
+/// never computes the unused `T3`; any other result is finished with `toPoint` (`4M`).
+const Completed = struct {
+    e: Fe,
+    f: Fe,
+    g: Fe,
+    h: Fe,
+
+    inline fn toPoint(self: Completed) Point {
         return .{
-            .x = e.mul(f),
-            .y = g.mul(h),
-            .z = f.mul(g),
-            .t = e.mul(h),
+            .x = self.e.mul(self.f),
+            .y = self.g.mul(self.h),
+            .z = self.f.mul(self.g),
+            .t = self.e.mul(self.h),
+        };
+    }
+
+    inline fn toProj(self: Completed) ProjPoint {
+        return .{
+            .x = self.e.mul(self.f),
+            .y = self.g.mul(self.h),
+            .z = self.f.mul(self.g),
         };
     }
 };
@@ -368,26 +359,33 @@ fn recodeSigned4(scalar: Scalar) [112]i8 {
         l12.digits ++ l13.digits;
 }
 
+/// Returns `0xFFFF_FFFF` if `secret_abs == target` and `0` otherwise, through a volatile barrier.
+///
+/// The barrier on the *mask* is essential: without it an optimizing backend recognizes
+/// `sel ^ (mask & (sel ^ table[j]))` with an all-zeros / all-ones mask as a conditional
+/// copy and, depending on the target and tuning, lowers the table scan to real branches
+/// on the secret digit. An opaque mask leaves it nothing but bitwise arithmetic.
 inline fn eqMask32(secret_abs: u32, target: u32) u32 {
     const x: u32 = secret_abs ^ target;
-    return 0 -% (((x | (0 -% x)) >> 31) ^ 1);
+    // `(x | -x) >> 31` is 1 iff `x != 0`.
+    return ctBarrierU32(0 -% (((x | (0 -% x)) >> 31) ^ 1));
 }
 
 inline fn buildCachedTable8(base: Point) [8]CachedPoint {
     const c0 = CachedPoint.fromPoint(base);
     const p2 = base.dbl();
     const c1 = CachedPoint.fromPoint(p2);
-    const p3 = p2.addCached(c0);
+    const p3 = p2.addCached(c0).toPoint();
     const c2 = CachedPoint.fromPoint(p3);
-    const p4 = p3.addCached(c0);
+    const p4 = p3.addCached(c0).toPoint();
     const c3 = CachedPoint.fromPoint(p4);
-    const p5 = p4.addCached(c0);
+    const p5 = p4.addCached(c0).toPoint();
     const c4 = CachedPoint.fromPoint(p5);
-    const p6 = p5.addCached(c0);
+    const p6 = p5.addCached(c0).toPoint();
     const c5 = CachedPoint.fromPoint(p6);
-    const p7 = p6.addCached(c0);
+    const p7 = p6.addCached(c0).toPoint();
     const c6 = CachedPoint.fromPoint(p7);
-    const p8 = p7.addCached(c0);
+    const p8 = p7.addCached(c0).toPoint();
     const c7 = CachedPoint.fromPoint(p8);
     return .{ c0, c1, c2, c3, c4, c5, c6, c7 };
 }
@@ -430,7 +428,7 @@ inline fn selectAffine8(table: &[8]AffinePoint, digit: i8) AffinePoint {
 
 fn dbl4N(p: Point, n: usize) Point {
     if (n == 0) return p;
-    tail return dbl4N(p.dbl4(), n -% 1);
+    tail return dbl4N(p.toProj().dbl4(), n -% 1);
 }
 
 fn toAffineWithZInv(p: Point, z_inv: Fe) AffinePoint {
@@ -615,7 +613,7 @@ pub const Element = struct {
         const digits = recodeSigned4(scalar);
         const table = buildCachedTable8(self.inner);
         const acc0 = Point.identity.addCached(selectCached8(&table, digits[111]));
-        return .{ .inner = scalarMulWinLoop(&table, &digits, 111, acc0) };
+        return .{ .inner = scalarMulWinLoop(&table, &digits, 111, acc0).toPoint() };
     }
 
     /// Constant-time variable-base scalar multiplication borrowing an affine `SecretScalar`.
@@ -624,7 +622,7 @@ pub const Element = struct {
     }
 
     /// Constant-time fixed-base scalar multiplication `scalar * generator` using the
-    /// `comptime`-derived `Z = 1` radix-2^56 `BASE_TABLE` (`52` doublings + `112` `7M` adds).
+    /// `comptime`-derived `Z = 1` radix-2^56 `BASE_TABLE` (`52` doublings + `112` `8M` adds).
     pub fn scalarMulBase(scalar: Scalar) Element {
         const digits = recodeSigned4(scalar);
         return .{ .inner = scalarMulBaseLoop(&digits, 14, Point.identity) };
@@ -647,7 +645,7 @@ pub const Element = struct {
         const digits = recodeSigned4(scalar);
         const table = buildCachedTable8(self.inner);
         const acc0 = Point.identity.addCached(selectCached8(&table, digits[111]));
-        return .{ .inner = try scalarMulIoWinLoop(&table, &digits, io, 111, acc0) };
+        return .{ .inner = (try scalarMulIoWinLoop(&table, &digits, io, 111, acc0)).toPoint() };
     }
 
     /// Cooperative stackful-coroutine scalar multiplication borrowing a `SecretScalar`.
@@ -684,15 +682,18 @@ pub const Element = struct {
     }
 };
 
+/// Each window computes `acc = 16 * acc + digit * P`. The sum stays in completed
+/// form because the next window only doubles it (no `T` needed); the caller
+/// finishes just the final sum as a full extended point.
 fn scalarMulWinLoop(
     table: &[8]CachedPoint,
     digits: &[112]i8,
     k: usize,
-    acc: Point,
-) Point {
+    acc: Completed,
+) Completed {
     if (k == 0) return acc;
     const win_idx = k -% 1;
-    const next_acc = acc.dbl4().addCached(selectCached8(table, digits[win_idx]));
+    const next_acc = acc.toProj().dbl4().addCached(selectCached8(table, digits[win_idx]));
     tail return scalarMulWinLoop(table, digits, win_idx, next_acc);
 }
 
@@ -701,33 +702,33 @@ fn scalarMulIoWinLoop(
     digits: &[112]i8,
     io: std.Io,
     k: usize,
-    acc: Point,
-) std.Io.Cancelable!Point {
+    acc: Completed,
+) std.Io.Cancelable!Completed {
     if (k == 0) return acc;
     const win_idx = k -% 1;
     // Public window-counter checkpoint (`win_idx = 95, 79, 63, 47, 31, 15` -> 6 yields).
     if ((win_idx & 15) == 15) {
         try io.yield();
     }
-    const next_acc = acc.dbl4().addCached(selectCached8(table, digits[win_idx]));
+    const next_acc = acc.toProj().dbl4().addCached(selectCached8(table, digits[win_idx]));
     tail return scalarMulIoWinLoop(table, digits, io, win_idx, next_acc);
 }
 
 inline fn addBaseCombStep(digits: &[112]i8, w: usize, acc: Point) Point {
-    const a0 = acc.addAffine(selectAffine8(&BASE_TABLE[0], digits[0 * 14 +% w]));
-    const a1 = a0.addAffine(selectAffine8(&BASE_TABLE[1], digits[1 * 14 +% w]));
-    const a2 = a1.addAffine(selectAffine8(&BASE_TABLE[2], digits[2 * 14 +% w]));
-    const a3 = a2.addAffine(selectAffine8(&BASE_TABLE[3], digits[3 * 14 +% w]));
-    const a4 = a3.addAffine(selectAffine8(&BASE_TABLE[4], digits[4 * 14 +% w]));
-    const a5 = a4.addAffine(selectAffine8(&BASE_TABLE[5], digits[5 * 14 +% w]));
-    const a6 = a5.addAffine(selectAffine8(&BASE_TABLE[6], digits[6 * 14 +% w]));
-    return a6.addAffine(selectAffine8(&BASE_TABLE[7], digits[7 * 14 +% w]));
+    const a0 = acc.addAffine(selectAffine8(&BASE_TABLE[0], digits[0 * 14 +% w])).toPoint();
+    const a1 = a0.addAffine(selectAffine8(&BASE_TABLE[1], digits[1 * 14 +% w])).toPoint();
+    const a2 = a1.addAffine(selectAffine8(&BASE_TABLE[2], digits[2 * 14 +% w])).toPoint();
+    const a3 = a2.addAffine(selectAffine8(&BASE_TABLE[3], digits[3 * 14 +% w])).toPoint();
+    const a4 = a3.addAffine(selectAffine8(&BASE_TABLE[4], digits[4 * 14 +% w])).toPoint();
+    const a5 = a4.addAffine(selectAffine8(&BASE_TABLE[5], digits[5 * 14 +% w])).toPoint();
+    const a6 = a5.addAffine(selectAffine8(&BASE_TABLE[6], digits[6 * 14 +% w])).toPoint();
+    return a6.addAffine(selectAffine8(&BASE_TABLE[7], digits[7 * 14 +% w])).toPoint();
 }
 
 fn scalarMulBaseLoop(digits: &[112]i8, rem: usize, acc: Point) Point {
     if (rem == 0) return acc;
     const w = rem -% 1;
-    const shifted = if (w < 13) acc.dbl4() else acc;
+    const shifted = if (w < 13) acc.toProj().dbl4() else acc;
     const next_acc = addBaseCombStep(digits, w, shifted);
     tail return scalarMulBaseLoop(digits, w, next_acc);
 }
@@ -744,7 +745,7 @@ fn scalarMulBaseIoLoop(
     if ((w < 13) and ((w & 1) == 1)) {
         try io.yield();
     }
-    const shifted = if (w < 13) acc.dbl4() else acc;
+    const shifted = if (w < 13) acc.toProj().dbl4() else acc;
     const next_acc = addBaseCombStep(digits, w, shifted);
     tail return scalarMulBaseIoLoop(digits, io, w, next_acc);
 }
