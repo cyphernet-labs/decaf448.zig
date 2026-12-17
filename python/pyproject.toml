@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "decaf448"
-version = "0.1.0"
+version = "0.2.0"
 description = "RFC 9496 Decaf448 prime-order elliptic curve group, scalar arithmetic, key derivation, and homomorphic additive tweaking"
 readme = "README.md"
 license = { text = "Apache-2.0" }

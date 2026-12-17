@@ -16,4 +16,4 @@ default = ["std"]
 std = []
 
 [dependencies]
-decaf448-ffi = { version = "0.1.0", path = "../decaf448-ffi" }
+decaf448-ffi = { version = "0.2.0", path = "../decaf448-ffi" }
