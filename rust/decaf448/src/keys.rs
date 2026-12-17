@@ -11,6 +11,15 @@ use crate::error::{Error, Result};
 use crate::hex::{decode_hex_56, fmt_hex};
 use crate::scalar::Scalar;
 
+/// Canonical encoded Decaf448 secret key length in bytes (`56`).
+pub const SECRET_KEY_LEN: usize = SecretKey::LEN;
+
+/// Canonical encoded Decaf448 public key length in bytes (`56`).
+pub const PUBLIC_KEY_LEN: usize = PublicKey::LEN;
+
+/// Canonical encoded Decaf448 additive tweak length in bytes (`56`).
+pub const TWEAK_LEN: usize = Tweak::LEN;
+
 /// Canonical 56-byte Decaf448 private key scalar strictly in `[1, l - 1]`.
 ///
 /// Automatically wiped from memory on [`Drop`] (or explicitly via
@@ -148,6 +157,18 @@ impl SecretKey {
         let rc = unsafe { ffi::decaf448_pubkey_from_seckey(&mut out, &self.0) };
         debug_assert_eq!(rc, ffi::DECAF448_OK);
         PublicKey(out)
+    }
+
+    /// Bundles a clone of this secret key with its precomputed [`PublicKey`].
+    #[inline]
+    pub fn key_pair(&self) -> KeyPair {
+        KeyPair::from_secret_key(self.clone())
+    }
+
+    /// Alias for [`SecretKey::key_pair`] matching `schnorr448` conventions.
+    #[inline]
+    pub fn keypair(&self) -> KeyPair {
+        self.key_pair()
     }
 
     /// Computes the additively tweaked secret key `(self + tweak) mod l` in constant time.
@@ -363,6 +384,12 @@ impl PublicKey {
         Ok(Self(ffi::decaf448_pubkey_t {
             bytes: elem.encode(),
         }))
+    }
+
+    /// Alias for [`PublicKey::from_element`].
+    #[inline]
+    pub fn try_from_element(elem: Element) -> Result<Self> {
+        Self::from_element(elem)
     }
 
     /// Returns this public key as a Decaf448 group [`Element`].
@@ -787,4 +814,220 @@ impl TryFrom<&[u8]> for Tweak {
     fn try_from(slice: &[u8]) -> Result<Self> {
         Self::from_slice(slice)
     }
+}
+
+/// Validated Decaf448 key pair bundling a [`SecretKey`] with its immutably
+/// derived [`PublicKey`] (`pk = sk * G`).
+///
+/// Both fields are private and exposed only through immutable accessors so
+/// `public_key` cannot fall out of sync with `secret_key`. Secret key material
+/// is automatically wiped on [`Drop`] (or explicitly via [`KeyPair::zeroize`]),
+/// compared in constant time, and redacted in [`fmt::Debug`].
+#[derive(Clone)]
+pub struct KeyPair {
+    sk: SecretKey,
+    pk: PublicKey,
+}
+
+/// Naming alias matching `schnorr448`'s `Keypair`.
+pub type Keypair = KeyPair;
+
+impl KeyPair {
+    /// Constructs a [`KeyPair`] from a validated [`SecretKey`], deriving
+    /// `pk = sk * G` in constant time.
+    #[inline]
+    #[must_use]
+    pub fn from_secret_key(secret: SecretKey) -> Self {
+        let pk = secret.public_key();
+        Self { sk: secret, pk }
+    }
+
+    /// Validates 56 canonical little-endian secret key bytes in `[1, l - 1]`
+    /// and derives the paired [`PublicKey`].
+    pub fn from_bytes(mut bytes: [u8; SECRET_KEY_LEN]) -> Result<Self> {
+        let res = SecretKey::from_bytes(bytes);
+        zeroize(&mut bytes);
+        Ok(Self::from_secret_key(res?))
+    }
+
+    /// Alias for [`KeyPair::from_bytes`] matching `x448decaf` conventions.
+    #[inline]
+    pub fn from_secret_key_bytes(bytes: [u8; SECRET_KEY_LEN]) -> Result<Self> {
+        Self::from_bytes(bytes)
+    }
+
+    /// Validates a 56-byte secret key slice and derives the paired [`PublicKey`].
+    pub fn from_slice(slice: &[u8]) -> Result<Self> {
+        Ok(Self::from_secret_key(SecretKey::from_slice(slice)?))
+    }
+
+    /// Alias for [`KeyPair::from_slice`] matching `x448decaf` conventions.
+    #[inline]
+    pub fn from_secret_key_slice(slice: &[u8]) -> Result<Self> {
+        Self::from_slice(slice)
+    }
+
+    /// Reduces 112 uniform seed bytes modulo `l` (RFC 9496 §5.4) into a
+    /// [`SecretKey`] and derives its paired [`PublicKey`].
+    pub fn from_bytes_wide(wide: &[u8; SecretKey::WIDE_LEN]) -> Result<Self> {
+        Ok(Self::from_secret_key(SecretKey::from_bytes_wide(wide)?))
+    }
+
+    /// Reduces a 112-byte uniform seed slice modulo `l` into a [`KeyPair`].
+    pub fn from_slice_wide(slice: &[u8]) -> Result<Self> {
+        Ok(Self::from_secret_key(SecretKey::from_slice_wide(slice)?))
+    }
+
+    /// Borrows the validated [`SecretKey`].
+    #[inline]
+    #[must_use]
+    pub const fn secret_key(&self) -> &SecretKey {
+        &self.sk
+    }
+
+    /// Borrows the immutably derived [`PublicKey`].
+    #[inline]
+    #[must_use]
+    pub const fn public_key(&self) -> &PublicKey {
+        &self.pk
+    }
+
+    /// Consumes this [`KeyPair`] and returns `(SecretKey, PublicKey)` without copying `SecretKey`.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (SecretKey, PublicKey) {
+        (self.sk, self.pk)
+    }
+
+    /// Returns a new additively tweaked key pair `(sk + tweak mod l, pk + tweak * G)`.
+    pub fn tweak_add(&self, tweak: &Tweak) -> Result<Self> {
+        let new_sk = self.sk.tweak_add(tweak)?;
+        let new_pk = self.pk.tweak_add(tweak)?;
+        Ok(Self {
+            sk: new_sk,
+            pk: new_pk,
+        })
+    }
+
+    /// Consumes and immediately wipes the secret key bytes in memory.
+    #[inline]
+    pub fn zeroize(self) {
+        self.sk.zeroize();
+    }
+}
+
+impl PartialEq for KeyPair {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let sk_eq = self.sk == other.sk;
+        let pk_eq = self.pk == other.pk;
+        sk_eq & pk_eq
+    }
+}
+
+impl Eq for KeyPair {}
+
+impl fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyPair")
+            .field("secret_key", &self.sk)
+            .field("public_key", &self.pk)
+            .finish()
+    }
+}
+
+impl From<SecretKey> for KeyPair {
+    #[inline]
+    fn from(secret: SecretKey) -> Self {
+        Self::from_secret_key(secret)
+    }
+}
+
+impl From<&SecretKey> for KeyPair {
+    #[inline]
+    fn from(secret: &SecretKey) -> Self {
+        Self::from_secret_key(secret.clone())
+    }
+}
+
+impl FromStr for KeyPair {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(Self::from_secret_key(SecretKey::from_str(s)?))
+    }
+}
+
+impl TryFrom<[u8; SECRET_KEY_LEN]> for KeyPair {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(bytes: [u8; SECRET_KEY_LEN]) -> Result<Self> {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl TryFrom<&[u8; SECRET_KEY_LEN]> for KeyPair {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(bytes: &[u8; SECRET_KEY_LEN]) -> Result<Self> {
+        let mut copy = *bytes;
+        let res = Self::from_bytes(copy);
+        zeroize(&mut copy);
+        res
+    }
+}
+
+impl TryFrom<&[u8]> for KeyPair {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(slice: &[u8]) -> Result<Self> {
+        Self::from_slice(slice)
+    }
+}
+
+/// Branchlessly orders two [`PublicKey`] values in ascending unsigned
+/// byte-lexicographical order (`(lo, hi)` with `lo <= hi`, `bytes[0]` most significant).
+#[must_use]
+pub fn order_public_keys(a: &PublicKey, b: &PublicKey) -> (PublicKey, PublicKey) {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut gt: u32 = 0;
+    let mut eq: u32 = 1;
+    let mut idx = 0;
+    while idx < PUBLIC_KEY_LEN {
+        let ai = ab[idx] as u32;
+        let bi = bb[idx] as u32;
+        let a_gt_b = bi.wrapping_sub(ai) >> 31;
+        let a_lt_b = ai.wrapping_sub(bi) >> 31;
+        let byte_neq = a_gt_b | a_lt_b;
+        gt |= eq & a_gt_b;
+        eq &= 1 ^ byte_neq;
+        idx += 1;
+    }
+    let swap = 0u32.wrapping_sub(gt);
+    // SAFETY: `swap` is a valid initialized local `u32`; volatile read prevents branchy select.
+    let mask = (unsafe { core::ptr::read_volatile(&raw const swap) }) as u8;
+    let mut lo = [0u8; PUBLIC_KEY_LEN];
+    let mut hi = [0u8; PUBLIC_KEY_LEN];
+    let mut i = 0;
+    while i < PUBLIC_KEY_LEN {
+        let diff = (ab[i] ^ bb[i]) & mask;
+        lo[i] = ab[i] ^ diff;
+        hi[i] = bb[i] ^ diff;
+        i += 1;
+    }
+    (
+        PublicKey(ffi::decaf448_pubkey_t { bytes: lo }),
+        PublicKey(ffi::decaf448_pubkey_t { bytes: hi }),
+    )
+}
+
+/// Sorts `pubkeys` in-place in ascending unsigned byte-lexicographical order
+/// with zero heap allocation (compatible with BIP-0327 `KeySort`).
+#[inline]
+pub fn sort_public_keys(pubkeys: &mut [PublicKey]) {
+    pubkeys.sort_unstable();
 }

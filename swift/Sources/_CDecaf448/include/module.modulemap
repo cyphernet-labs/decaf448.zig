@@ -1,0 +1,4 @@
+module _CDecaf448 {
+    header "decaf448.h"
+    export *
+}

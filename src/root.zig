@@ -35,6 +35,15 @@ pub const PublicKey = keys.PublicKey;
 /// Canonical 56-byte little-endian additive tweak encoding a scalar in `[0, l - 1]`.
 pub const Tweak = keys.Tweak;
 
+/// Validated Decaf448 key pair caching `public_key = derivePublicKey(secret_key)`.
+pub const KeyPair = keys.KeyPair;
+
+/// Naming alias matching `schnorr448`'s `Keypair`.
+pub const Keypair = keys.Keypair;
+
+/// Lexicographically ordered pair of Decaf448 public keys (`lo <= hi`).
+pub const OrderedPublicKeys = keys.OrderedPublicKeys;
+
 /// Validates that `sk` is a canonical non-zero secret key in `[1, l - 1]`.
 pub const validateSecretKey = keys.validateSecretKey;
 
@@ -50,10 +59,54 @@ pub const tweakAddSecret = keys.tweakAddSecret;
 /// Computes the additively tweaked public key `P + tweak * G`.
 pub const tweakAddPublic = keys.tweakAddPublic;
 
+/// Passes a 32-bit value through a `*const volatile u32` load barrier.
+pub const ctBarrierU32 = keys.ctBarrierU32;
+
+/// Converts `cond` (`0` or `1`) into an opaque `0x0000_0000` or `0xFFFF_FFFF` 32-bit mask.
+pub const ctMaskU32 = keys.ctMaskU32;
+
+/// Converts `cond` (`0` or `1`) into an opaque `0x00` or `0xFF` byte mask.
+pub const ctMaskU8 = keys.ctMaskU8;
+
+/// Checks whether a 56-byte buffer is all zeros in constant time.
+pub const ctIsZero56 = keys.ctIsZero56;
+
+/// Constant-time 56-byte all-zero check returning `1` iff `a.* == [0; 56]`, `0` otherwise.
+pub const ctIsZero56Bit = keys.ctIsZero56Bit;
+
+/// Compares two 56-byte buffers in constant time without short-circuit branching.
+pub const ctEql56 = keys.ctEql56;
+
+/// Constant-time 56-byte equality returning `1` iff `a.* == b.*`, `0` otherwise.
+pub const ctEql56Bit = keys.ctEql56Bit;
+
+/// Constant-time unsigned lexicographical `<` check over 56-byte arrays (`1` iff `a.* < b.*`).
+pub const ctLessThan56 = keys.ctLessThan56;
+
+/// Constant-time 56-byte selection (`b.*` when `cond == 1`, `a.*` when `0`).
+pub const ctSelect56 = keys.ctSelect56;
+
+/// Constant-time in-place conditional swap of two 56-byte buffers when `swap == 1`.
+pub const ctCondSwap56 = keys.ctCondSwap56;
+
+/// Branchlessly orders two 56-byte public keys in ascending lexicographical order.
+pub const orderPublicKeys = keys.orderPublicKeys;
+
+/// Sorts a slice of public keys in-place in ascending lexicographical byte order in constant time.
+pub const sortPublicKeys = keys.sortPublicKeys;
+
+/// Securely wipes a word-aligned fixed-size byte buffer using native word-width volatile stores.
+pub const wipeAligned = keys.wipeAligned;
+
+/// Securely wipes all stack bytes of an opaque Decaf448 `Element`.
+pub const zeroizeElement = keys.zeroizeElement;
+
 /// Securely wipes all bytes in `buf` using volatile writes so the compiler
 /// cannot optimize away cleanup of sensitive key material.
 pub fn zeroize(buf: []u8) void {
-    std.crypto.secureZero(u8, buf);
+    if (!@inComptime()) {
+        std.crypto.secureZero(u8, buf);
+    }
 }
 
 // ============================================================================

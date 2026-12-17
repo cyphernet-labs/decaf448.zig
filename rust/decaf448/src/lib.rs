@@ -43,13 +43,26 @@ pub use decaf448_ffi as ffi;
 mod ct;
 mod element;
 mod error;
-mod hex;
+pub mod hex;
 mod keys;
 mod scalar;
 
+/// Canonical encoded Decaf448 scalar length in bytes (`56`).
+pub const SCALAR_LEN: usize = Scalar::LEN;
+
+/// Wide scalar input length in bytes (`112`).
+pub const WIDE_SCALAR_LEN: usize = Scalar::WIDE_LEN;
+
+/// Canonical encoded RFC 9496 Decaf448 group element length in bytes (`56`).
+pub const ELEMENT_LEN: usize = Element::LEN;
+
+pub use crate::ct::{StackSeckey, ct_eq, ct_is_zero, zeroize};
 pub use crate::element::Element;
 pub use crate::error::{Error, Result};
-pub use crate::keys::{PublicKey, SecretKey, Tweak};
+pub use crate::keys::{
+    KeyPair, Keypair, PUBLIC_KEY_LEN, PublicKey, SECRET_KEY_LEN, SecretKey, TWEAK_LEN, Tweak,
+    order_public_keys, sort_public_keys,
+};
 pub use crate::scalar::Scalar;
 
 // Compile-time layout assertions guaranteeing `#[repr(transparent)]` ABI equivalence.

@@ -170,16 +170,21 @@ const Point = struct {
         };
     }
 
-    /// Constant-time selection across all four coordinates using a single
-    /// volatile mask barrier: returns `b` when `cond == 1`, `a` when `cond == 0`.
-    fn ctSelect(a: Point, b: Point, cond: u1) Point {
-        const mask = ctMask(cond);
+    /// Constant-time selection across all four coordinates using a precomputed
+    /// `0` / `0xFFFF_FFFF` mask.
+    inline fn ctSelectMask(a: Point, b: Point, mask: u32) Point {
         return .{
             .x = Fe.ctSelectMask(a.x, b.x, mask),
             .y = Fe.ctSelectMask(a.y, b.y, mask),
             .z = Fe.ctSelectMask(a.z, b.z, mask),
             .t = Fe.ctSelectMask(a.t, b.t, mask),
         };
+    }
+
+    /// Constant-time selection across all four coordinates using a single
+    /// volatile mask barrier: returns `b` when `cond == 1`, `a` when `cond == 0`.
+    fn ctSelect(a: Point, b: Point, cond: u1) Point {
+        return ctSelectMask(a, b, ctMask(cond));
     }
 
     /// Securely wipes all four coordinate buffers at runtime.
@@ -282,8 +287,7 @@ const CachedPoint = struct {
         };
     }
 
-    inline fn condNeg(self: CachedPoint, neg_cond: u1) CachedPoint {
-        const mask = ctMask(neg_cond);
+    inline fn condNegMask(self: CachedPoint, mask: u32) CachedPoint {
         return .{
             .x = Fe.ctSelectMask(self.x, self.x.neg(), mask),
             .y = self.y,
@@ -325,8 +329,7 @@ const AffinePoint = struct {
         };
     }
 
-    inline fn condNeg(self: AffinePoint, neg_cond: u1) AffinePoint {
-        const mask = ctMask(neg_cond);
+    inline fn condNegMask(self: AffinePoint, mask: u32) AffinePoint {
         return .{
             .x = Fe.ctSelectMask(self.x, self.x.neg(), mask),
             .y = self.y,
@@ -387,14 +390,14 @@ inline fn selectCached8(table: *const [8]CachedPoint, digit: i8) CachedPoint {
     const di: i32 = digit;
     const raw: u32 = @bitCast(di);
     const sign: u1 = @truncate(raw >> 31);
-    const sign_mask: u32 = 0 -% @as(u32, sign);
+    const sign_mask: u32 = ctMask(sign);
     const abs_d: u32 = ctBarrierU32((raw ^ sign_mask) -% sign_mask); // |digit| in [0, 8]
 
     var sel = CachedPoint.identity;
     inline for (1..9) |j| {
         sel = CachedPoint.ctSelectMask(sel, table[j - 1], ctEqMask(abs_d, j));
     }
-    return sel.condNeg(sign);
+    return sel.condNegMask(sign_mask);
 }
 
 /// Unconditionally scans all 8 entries of an affine base-point sub-table
@@ -403,14 +406,14 @@ inline fn selectAffine8(table: *const [8]AffinePoint, digit: i8) AffinePoint {
     const di: i32 = digit;
     const raw: u32 = @bitCast(di);
     const sign: u1 = @truncate(raw >> 31);
-    const sign_mask: u32 = 0 -% @as(u32, sign);
+    const sign_mask: u32 = ctMask(sign);
     const abs_d: u32 = ctBarrierU32((raw ^ sign_mask) -% sign_mask); // |digit| in [0, 8]
 
     var sel = AffinePoint.identity;
     inline for (1..9) |j| {
         sel = AffinePoint.ctSelectMask(sel, table[j - 1], ctEqMask(abs_d, j));
     }
-    return sel.condNeg(sign);
+    return sel.condNegMask(sign_mask);
 }
 
 /// Comptime-derived radix-2^56 base-point table:
@@ -634,6 +637,22 @@ pub const Element = struct {
     /// `a` when `cond == 0`.
     pub fn ctSelect(a: Element, b: Element, cond: u1) Element {
         return .{ .inner = Point.ctSelect(a.inner, b.inner, cond) };
+    }
+
+    /// Constant-time conditional in-place swap of two group elements when `swap == 1`.
+    pub fn ctCondSwap(a: *Element, b: *Element, swap: u1) void {
+        const mask = ctMask(swap);
+        const sel_a = Point.ctSelectMask(a.inner, b.inner, mask);
+        const sel_b = Point.ctSelectMask(b.inner, a.inner, mask);
+        a.inner = sel_a;
+        b.inner = sel_b;
+    }
+
+    /// Securely wipes all internal coordinate limbs in memory via 32-bit volatile stores.
+    pub fn zeroize(self: *Element) void {
+        if (!@inComptime()) {
+            self.inner.zeroize();
+        }
     }
 };
 

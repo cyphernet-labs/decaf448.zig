@@ -1,0 +1,17 @@
+{
+  "name": "decaf448",
+  "description": "RFC 9496 Decaf448 prime-order elliptic curve group, scalar arithmetic, key derivation, and homomorphic additive tweaking for Swift 6.",
+  "licenseURL": "https://github.com/cyphernet-labs/decaf448.zig/blob/main/LICENSE",
+  "originalPublicationTime": "2026-12-17T00:00:00Z",
+  "readMeURL": "https://github.com/cyphernet-labs/decaf448.zig/blob/main/swift/README.md",
+  "repositoryURLs": [
+    "https://github.com/cyphernet-labs/decaf448.zig",
+    "https://github.com/cyphernet-labs/decaf448.zig.git"
+  ],
+  "author": {
+    "name": "Dr Maxim Orlovsky",
+    "email": "orlovsky@cyphernet.io",
+    "description": "Cyphernet Labs, Institute for Distributed and Cognitive Systems, Switzerland",
+    "url": "https://cyphernet.io"
+  }
+}

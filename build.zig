@@ -248,8 +248,11 @@ const ct_matrix = [_]CtConfig{
 
 /// The library under test, in one of the forms the harness can link.
 const CtLibrary = union(enum) {
-    /// `src/c_api.zig` compiled by this build.
-    zig_object: *std.Build.Step.Compile,
+    /// `src/c_api.zig` + `tools/ct-trace/zig_shim.zig` compiled by this build.
+    zig_objects: struct {
+        c_api: *std.Build.Step.Compile,
+        zig_shim: *std.Build.Step.Compile,
+    },
     /// Object file emitted by Gig's own backend.
     object_file: std.Build.LazyPath,
     /// C source emitted by Gig's C backend, plus the directory holding `gig.h`.
@@ -289,6 +292,33 @@ fn ctZigLibrary(
     });
 }
 
+fn ctZigShim(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    code_model: std.builtin.CodeModel,
+) *std.Build.Step.Compile {
+    const decaf_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .code_model = code_model,
+    });
+    return b.addObject(.{
+        .name = "decaf448-zig-shim",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(ct_dir ++ "/zig_shim.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+            .code_model = code_model,
+            .imports = &.{
+                .{ .name = "decaf448", .module = decaf_mod },
+            },
+        }),
+    });
+}
 /// State shared by all runs of the `ct-check` step.
 const CtContext = struct {
     step: *std.Build.Step,
@@ -315,17 +345,24 @@ fn addCtRun(
         .link_libc = false,
         .code_model = platform.code_model,
     });
+    const harness_flags: []const []const u8 = switch (library) {
+        .zig_objects => &.{ "-ffreestanding", "-DCT_TRACE_ZIG_TYPES" },
+        else => &.{"-ffreestanding"},
+    };
     mod.addCSourceFiles(.{
         .root = b.path(ct_dir),
         .files = &.{ "harness.c", platform.plat_c },
-        .flags = &.{"-ffreestanding"},
+        .flags = harness_flags,
     });
     if (platform.start_asm) |start_asm| {
         mod.addAssemblyFile(b.path(b.fmt("{s}/{s}", .{ ct_dir, start_asm })));
     }
     mod.addIncludePath(b.path("include"));
     switch (library) {
-        .zig_object => |object| mod.addObject(object),
+        .zig_objects => |objs| {
+            mod.addObject(objs.c_api);
+            mod.addObject(objs.zig_shim);
+        },
         .object_file => |file| mod.addObjectFile(file),
         .gig_c => |gig_c| {
             mod.addCSourceFile(.{
@@ -416,10 +453,11 @@ fn addCtCheckStep(b: *std.Build) void {
     reference_mod.addCSourceFiles(.{
         .root = b.path(ct_dir),
         .files = &.{ "harness.c", "plat_host.c" },
-        .flags = &.{"-DCT_HOST"},
+        .flags = &.{ "-DCT_HOST", "-DCT_TRACE_ZIG_TYPES" },
     });
     reference_mod.addIncludePath(b.path("include"));
     reference_mod.addObject(ctZigLibrary(b, host, .ReleaseFast, .default));
+    reference_mod.addObject(ctZigShim(b, host, .ReleaseFast, .default));
     const reference = b.addRunArtifact(b.addExecutable(.{ .name = "ct-reference", .root_module = reference_mod }));
     report.addFileArg(reference.captureStdOut(.{}));
 
@@ -429,12 +467,30 @@ fn addCtCheckStep(b: *std.Build) void {
             @tagName(target.result.cpu.arch), config.cpu, ctModeName(config.optimize),
         });
         const library = ctZigLibrary(b, target, config.optimize, config.platform.code_model);
-        addCtRun(b, ctx, config.platform, target, name, .{ .zig_object = library });
+        const shim = ctZigShim(b, target, config.optimize, config.platform.code_model);
+        addCtRun(b, ctx, config.platform, target, name, .{
+            .zig_objects = .{ .c_api = library, .zig_shim = shim },
+        });
     }
 
     // Optional: the Gig library, through Gig's C backend (compiled by this toolchain's clang)
     // and through Gig's own x86-64 backend.
     if (gig_bin) |gig| {
+        const gig_report = b.addRunArtifact(analyze);
+        gig_report.has_side_effects = true;
+        step.dependOn(&gig_report.step);
+        const gig_ref_mod = b.createModule(.{ .target = host, .optimize = .ReleaseFast, .link_libc = true });
+        gig_ref_mod.addCSourceFiles(.{
+            .root = b.path(ct_dir),
+            .files = &.{ "harness.c", "plat_host.c" },
+            .flags = &.{"-DCT_HOST"},
+        });
+        gig_ref_mod.addIncludePath(b.path("include"));
+        gig_ref_mod.addObject(ctZigLibrary(b, host, .ReleaseFast, .default));
+        const gig_ref = b.addRunArtifact(b.addExecutable(.{ .name = "ct-gig-reference", .root_module = gig_ref_mod }));
+        gig_report.addFileArg(gig_ref.captureStdOut(.{}));
+        const gig_ctx: CtContext = .{ .step = step, .report = gig_report, .plugin = plugin, .diff = diff };
+
         const lib_dir = gig_lib_dir orelse @panic("-Dgig-bin requires -Dgig-lib-dir");
         const gig_sources = [_][]const u8{ "concurrent", "decaf448", "field", "keys", "root", "scalar" };
 
@@ -452,7 +508,7 @@ fn addCtCheckStep(b: *std.Build) void {
 
             const target = ctTarget(b, config.platform.triple, config.cpu);
             const name = b.fmt("gig-{s}-c-backend", .{@tagName(target.result.cpu.arch)});
-            addCtRun(b, ctx, config.platform, target, name, .{
+            addCtRun(b, gig_ctx, config.platform, target, name, .{
                 .gig_c = .{ .source = source, .include_dir = lib_dir },
             });
         }
@@ -465,7 +521,7 @@ fn addCtCheckStep(b: *std.Build) void {
         for (gig_sources) |name| emit_obj.addFileInput(b.path(b.fmt("gig/src/{s}.gig", .{name})));
         const object = emit_obj.addPrefixedOutputFileArg("-femit-bin=", "decaf448_gig.o");
         const native_target = ctTarget(b, ct_x86_64.triple, "x86_64");
-        addCtRun(b, ctx, &ct_x86_64, native_target, "gig-x86_64-native-backend", .{
+        addCtRun(b, gig_ctx, &ct_x86_64, native_target, "gig-x86_64-native-backend", .{
             .object_file = object,
         });
     }

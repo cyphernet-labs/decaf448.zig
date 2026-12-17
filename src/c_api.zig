@@ -104,9 +104,9 @@ fn statusFromError(err: root.Error) c_int {
     };
 }
 
-/// Wipes an 8-byte-aligned 56-byte staging buffer using 7 volatile 64-bit stores.
-inline fn wipeStaged56(buf: *align(8) [56]u8) void {
-    std.crypto.secureZero(u64, std.mem.bytesAsSlice(u64, buf));
+/// Wipes a word-aligned 56-byte staging buffer using native word-width volatile stores.
+inline fn wipeStaged56(buf: *align(@alignOf(usize)) [56]u8) void {
+    root.wipeAligned(56, buf);
 }
 
 // ============================================================================
@@ -135,7 +135,7 @@ pub export fn decaf448_scalar_reduce_wide(
     var reduced = Scalar.fromBytesWide(wide_ptr.bytes);
     defer reduced.zeroize();
 
-    var staged: [56]u8 align(8) = reduced.toBytes();
+    var staged: [56]u8 align(@alignOf(usize)) = reduced.toBytes();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -160,7 +160,7 @@ pub export fn decaf448_scalar_add(
 
     var res = sa.add(sb);
     defer res.zeroize();
-    var staged: [56]u8 align(8) = res.toBytes();
+    var staged: [56]u8 align(@alignOf(usize)) = res.toBytes();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -185,7 +185,7 @@ pub export fn decaf448_scalar_sub(
 
     var res = sa.sub(sb);
     defer res.zeroize();
-    var staged: [56]u8 align(8) = res.toBytes();
+    var staged: [56]u8 align(@alignOf(usize)) = res.toBytes();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -210,7 +210,7 @@ pub export fn decaf448_scalar_mul(
 
     var res = sa.mul(sb);
     defer res.zeroize();
-    var staged: [56]u8 align(8) = res.toBytes();
+    var staged: [56]u8 align(@alignOf(usize)) = res.toBytes();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -231,7 +231,7 @@ pub export fn decaf448_scalar_neg(
 
     var res = sa.neg();
     defer res.zeroize();
-    var staged: [56]u8 align(8) = res.toBytes();
+    var staged: [56]u8 align(@alignOf(usize)) = res.toBytes();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -347,11 +347,14 @@ pub export fn decaf448_element_scalarmul(
     const point_ptr = point orelse return DECAF448_ERR_NULL_PTR;
     const scalar_ptr = scalar orelse return DECAF448_ERR_NULL_PTR;
 
-    const ep = Element.decode(point_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    var ep = Element.decode(point_ptr.bytes) catch return DECAF448_ERR_INVALID_ELEMENT;
+    defer ep.zeroize();
     var s = Scalar.fromBytesCanonical(scalar_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
     defer s.zeroize();
 
-    var staged: [56]u8 align(8) = ep.scalarMul(s).encode();
+    var prod = ep.scalarMul(s);
+    defer prod.zeroize();
+    var staged: [56]u8 align(@alignOf(usize)) = prod.encode();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -369,7 +372,9 @@ pub export fn decaf448_element_scalarmul_base(
     var s = Scalar.fromBytesCanonical(scalar_ptr.bytes) catch return DECAF448_ERR_INVALID_SCALAR;
     defer s.zeroize();
 
-    var staged: [56]u8 align(8) = Element.scalarMulBase(s).encode();
+    var prod = Element.scalarMulBase(s);
+    defer prod.zeroize();
+    var staged: [56]u8 align(@alignOf(usize)) = prod.encode();
     defer wipeStaged56(&staged);
 
     out_ptr.bytes = staged;
@@ -420,7 +425,7 @@ pub export fn decaf448_seckey_tweak_add(
     const sk_ptr = sk orelse return DECAF448_ERR_NULL_PTR;
     const tweak_ptr = tweak orelse return DECAF448_ERR_NULL_PTR;
 
-    var staged: [56]u8 align(8) = root.tweakAddSecret(sk_ptr.bytes, tweak_ptr.bytes) catch |err| {
+    var staged: [56]u8 align(@alignOf(usize)) = root.tweakAddSecret(sk_ptr.bytes, tweak_ptr.bytes) catch |err| {
         return statusFromError(err);
     };
     defer wipeStaged56(&staged);

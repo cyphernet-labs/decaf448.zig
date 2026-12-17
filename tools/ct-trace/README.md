@@ -4,8 +4,8 @@ Source-level constant-time code is not enough: whether a compiler keeps a masked
 branch-free depends on the target, the CPU tuning, the optimize mode, and the surrounding
 code. This check therefore looks at what the compiled library actually does.
 
-Every secret-dependent function of the C API is executed bare-metal under QEMU, once per
-secret for 24 different secrets, while a tracer records
+Every secret-dependent function of the C API and pure-Zig type/helper layer is executed
+bare-metal under QEMU, once per secret for 24 different secrets, while a tracer records
 
 - the address of every executed instruction, and
 - the address, direction and size of every memory access.
@@ -18,10 +18,10 @@ zig build ct-check
 ```
 
 ```text
-constant-time trace check (336 traced calls per configuration)
-  ok    zig-thumb-cortex_m4-ReleaseFast                336 calls, scalarmul = 6845786 instructions
-  ok    zig-aarch64-generic-ReleaseFast                336 calls, scalarmul = 1631942 instructions
-  ok    zig-x86_64-x86_64-ReleaseFast                  336 calls, scalarmul = 3475271 instructions
+constant-time trace check (672 traced calls per configuration)
+  ok    zig-thumb-cortex_m4-ReleaseFast                672 calls, scalarmul = 6847024 instructions
+  ok    zig-aarch64-generic-ReleaseFast                672 calls, scalarmul = 1632492 instructions
+  ok    zig-x86_64-x86_64-ReleaseFast                  672 calls, scalarmul = 3476333 instructions
   ...
 ct-check: 18/18 configurations constant-time
 ```
@@ -69,6 +69,10 @@ With a secret scalar, key or tweak and fixed public inputs: `decaf448_element_sc
 `decaf448_seckey_tweak_add`, `decaf448_scalar_mul`, `_add`, `_sub`, `_neg`, and
 `decaf448_scalar_reduce_wide`. With varying valid points (exercising decode, addition and
 encode on varying field values): `decaf448_element_scalarmul` and `decaf448_element_add`.
+Through `zig_shim.zig`, the check also traces the pure-Zig `KeyPair` (`fromSecretKey`,
+`fromSeedWide`, `validate`, `tweakAdd`, `eql`, `ctSelect`, `ctCondSwap`), `Scalar.ctSelect`,
+`Element.ctSelect`, 56-byte constant-time helpers (`ctEql56`, `ctIsZero56`, `ctSelect56`),
+branchless `orderPublicKeys`, and Batcher's oblivious `sortPublicKeys` network.
 
 The secrets are 15 pseudo-random canonical scalars plus edge shapes: `1`, `2`, `l - 1`, a
 single top bit, every 4-bit window equal to `8`, every window equal to `7`, `15`, `2^223`,
@@ -141,6 +145,7 @@ The comparison keeps at most 16 million events of the first trace.
 | File | Purpose |
 | --- | --- |
 | `harness.c` | Operations, secrets, controls; prints one result line per traced call. |
+| `zig_shim.zig` | Standalone C-callable wrapper for pure-Zig `KeyPair`, `Scalar`, `Element`, and 56-byte CT/sorting primitives. |
 | `ct_marker.h` | Marker addresses shared by the harness and the plugin. |
 | `cttrace.c` | QEMU TCG plugin: trace hashing and the `-Dct-diff` divergence report. |
 | `analyze.zig` | Verdict over all runs. |

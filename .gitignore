@@ -24,3 +24,15 @@ __pycache__/
 *.so
 *.dylib
 *.pyd
+.build/
+.swiftpm/
+swift/Artifacts/
+.gradle/
+kotlin/build/
+*.class
+js/wasm/
+node_modules/
+*.wasm
+*.tgz
+dist/
+*/dist/

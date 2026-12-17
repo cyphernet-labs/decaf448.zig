@@ -1,0 +1,54 @@
+{
+  "name": "decaf448",
+  "version": "0.2.0",
+  "description": "RFC 9496 Decaf448 prime-order elliptic curve group, scalar arithmetic, key derivation, and homomorphic additive tweaking (freestanding Zig WebAssembly)",
+  "license": "Apache-2.0",
+  "author": "Dr Maxim Orlovsky <orlovsky@cyphernet.io>",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./wasm": {
+      "types": "./src/wasm.d.ts",
+      "default": "./src/_wasm.js"
+    },
+    "./decaf448.wasm": "./wasm/decaf448.wasm"
+  },
+  "files": [
+    "src/**/*.js",
+    "src/**/*.d.ts",
+    "wasm/decaf448.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node ./scripts/build-wasm.js --dist",
+    "prepack": "node ./scripts/prepare-pack.js",
+    "test": "node --test ./test/*.test.js"
+  },
+  "keywords": [
+    "decaf448",
+    "edwards448",
+    "ed448",
+    "goldilocks",
+    "rfc9496",
+    "elliptic-curve",
+    "cryptography",
+    "wasm",
+    "zig"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cyphernet-labs/decaf448.zig.git",
+    "directory": "js"
+  },
+  "homepage": "https://decaf448.org"
+}

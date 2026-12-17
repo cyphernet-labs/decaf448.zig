@@ -18,6 +18,9 @@
 //!   Solinas folding routine `reduce28Limbs` using `2^446 == c (mod l)`.
 
 const std = @import("std");
+const field = @import("field.zig");
+const ctMask = field.ctMask;
+const ctBarrierU32 = field.ctBarrierU32;
 
 /// Decaf448 prime group order `l = 2^446 - c` in 14 little-endian `u32` limbs
 /// (RFC 9496 §5).
@@ -149,6 +152,30 @@ pub const Scalar = struct {
         return reduce28Limbs(prod);
     }
 
+    /// Constant-time selection using a precomputed `0` / `0xFFFF_FFFF` mask.
+    pub inline fn ctSelectMask(a: Scalar, b: Scalar, mask: u32) Scalar {
+        var out: [14]u32 = undefined;
+        inline for (0..14) |i| {
+            out[i] = a.limbs[i] ^ (mask & (a.limbs[i] ^ b.limbs[i]));
+        }
+        return .{ .limbs = out };
+    }
+
+    /// Constant-time conditional selection: returns `b` when `cond == 1`, `a` when `0`.
+    pub inline fn ctSelect(a: Scalar, b: Scalar, cond: u1) Scalar {
+        return ctSelectMask(a, b, ctMask(cond));
+    }
+
+    /// Constant-time conditional in-place swap of two scalars when `swap == 1`.
+    pub inline fn ctCondSwap(a: *Scalar, b: *Scalar, swap: u1) void {
+        const mask = ctMask(swap);
+        inline for (0..14) |i| {
+            const diff = (a.limbs[i] ^ b.limbs[i]) & mask;
+            a.limbs[i] ^= diff;
+            b.limbs[i] ^= diff;
+        }
+    }
+
     /// Returns `true` iff `self == 0` via constant-time OR-reduction over all 14 limbs.
     pub fn isZero(self: Scalar) bool {
         var acc: u32 = 0;
@@ -157,7 +184,7 @@ pub const Scalar = struct {
         }
         // `(acc | -acc) >> 31` is 1 iff `acc != 0`, 0 iff `acc == 0`.
         const eq_zero: u1 = @truncate(((acc | (0 -% acc)) >> 31) ^ 1);
-        return @bitCast(@as(u1, @truncate(ctMask(eq_zero))));
+        return @bitCast(@as(u1, @truncate(ctBarrierU32(eq_zero))));
     }
 
     /// Returns `true` iff `self == other` via constant-time XOR-OR-reduction over all 14 limbs.
@@ -167,7 +194,7 @@ pub const Scalar = struct {
             diff |= self.limbs[i] ^ other.limbs[i];
         }
         const eq: u1 = @truncate(((diff | (0 -% diff)) >> 31) ^ 1);
-        return @bitCast(@as(u1, @truncate(ctMask(eq))));
+        return @bitCast(@as(u1, @truncate(ctBarrierU32(eq))));
     }
 
     /// Extracts bit `index` (`0` = LSB, `447` = MSB) of this canonical scalar
@@ -184,19 +211,11 @@ pub const Scalar = struct {
 
     /// Securely wipes all limbs in memory to prevent secret data remanence.
     pub fn zeroize(self: *Scalar) void {
-        std.crypto.secureZero(u32, &self.limbs);
+        if (!@inComptime()) {
+            std.crypto.secureZero(u32, &self.limbs);
+        }
     }
 };
-
-/// Converts `cond` (`0` or `1`) to `0x0000_0000` or `0xFFFF_FFFF` through a
-/// volatile read barrier so the compiler cannot lower bitwise selection into
-/// secret-dependent conditional branches.
-inline fn ctMask(cond: u1) u32 {
-    const mask: u32 = 0 -% @as(u32, cond);
-    if (@inComptime()) return mask;
-    const ptr: *const volatile u32 = &mask;
-    return ptr.*;
-}
 
 /// Wipes a temporary limb buffer at runtime without blocking comptime evaluation.
 inline fn wipe(buf: []u32) void {
@@ -764,6 +783,16 @@ test "ctEql, isZero, and zeroize across all 14 limbs" {
         try testing.expect(!lm1.ctEql(perturbed));
         try testing.expect(!perturbed.ctEql(lm1));
     }
+
+    // ctSelect and ctCondSwap.
+    try testing.expect(Scalar.ctSelect(Scalar.one, lm1, 0).ctEql(Scalar.one));
+    try testing.expect(Scalar.ctSelect(Scalar.one, lm1, 1).ctEql(lm1));
+    var swap_a = Scalar.one;
+    var swap_b = lm1;
+    Scalar.ctCondSwap(&swap_a, &swap_b, 0);
+    try testing.expect(swap_a.ctEql(Scalar.one) and swap_b.ctEql(lm1));
+    Scalar.ctCondSwap(&swap_a, &swap_b, 1);
+    try testing.expect(swap_a.ctEql(lm1) and swap_b.ctEql(Scalar.one));
 
     // zeroize wipes every limb.
     var secret = lm1;

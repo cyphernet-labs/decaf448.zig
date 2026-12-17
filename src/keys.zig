@@ -18,8 +18,35 @@
 //!   `Scalar` temporary on both success and error exit paths.
 
 const std = @import("std");
+const field = @import("field.zig");
 const Scalar = @import("scalar.zig").Scalar;
 const Element = @import("decaf448.zig").Element;
+
+/// Passes a 32-bit value through a `*const volatile u32` load barrier so LLVM
+/// cannot track boolean/value ranges or lower bitwise selection into branches.
+pub const ctBarrierU32 = field.ctBarrierU32;
+
+/// Converts `cond` (`0` or `1`) into an opaque `0x0000_0000` or `0xFFFF_FFFF`
+/// 32-bit mask via double `ctBarrierU32` barriers.
+pub const ctMaskU32 = field.ctMask;
+
+/// Converts `cond` (`0` or `1`) into an opaque `0x00` or `0xFF` byte mask.
+/// Routing both `cond` and the negated mask through `ctBarrierU32` prevents
+/// LLVM from recognizing `{0x00, 0xFF}` as a select over branch/address paths.
+pub inline fn ctMaskU8(cond: u1) u8 {
+    if (@inComptime()) return 0 -% @as(u8, cond);
+    const c: u32 = ctBarrierU32(cond);
+    return @truncate(ctBarrierU32(0 -% c));
+}
+
+/// Securely wipes a word-aligned byte buffer using native word-width volatile stores.
+pub inline fn wipeAligned(comptime len: usize, buf: *align(@alignOf(usize)) [len]u8) void {
+    comptime {
+        if (len % @sizeOf(usize) != 0) @compileError("wipeAligned length must be a multiple of usize");
+    }
+    if (@inComptime()) return;
+    std.crypto.secureZero(usize, std.mem.bytesAsSlice(usize, buf));
+}
 
 /// Error set shared across Decaf448 scalar, group, key, and tweak operations.
 pub const Error = error{
@@ -55,7 +82,8 @@ pub fn validateSecretKey(sk: SecretKey) Error!void {
 /// Returns `error.InvalidPublicKey` if `pk` fails canonical decoding or encodes
 /// the identity element.
 pub fn validatePublicKey(pk: PublicKey) Error!void {
-    const elem = Element.decode(pk) catch return error.InvalidPublicKey;
+    var elem = Element.decode(pk) catch return error.InvalidPublicKey;
+    defer elem.zeroize();
     if (elem.isIdentity()) return error.InvalidPublicKey;
 }
 
@@ -64,13 +92,15 @@ pub fn validatePublicKey(pk: PublicKey) Error!void {
 ///
 /// Returns `error.InvalidSecretKey` if `sk == 0` or `sk >= l`.
 /// Uses constant-time base-point scalar multiplication and wipes the parsed
-/// secret scalar via `defer` on both success and error paths.
+/// secret scalar and intermediate curve point via `defer` on all exit paths.
 pub fn derivePublicKey(sk: SecretKey) Error!PublicKey {
     var x = Scalar.fromBytesCanonical(sk) catch return error.InvalidSecretKey;
     defer x.zeroize();
     if (x.isZero()) return error.InvalidSecretKey;
 
-    return Element.scalarMulBase(x).encode();
+    var pk_elem = Element.scalarMulBase(x);
+    defer pk_elem.zeroize();
+    return pk_elem.encode();
 }
 
 /// Computes the additively tweaked secret key `(sk + tweak) mod l`.
@@ -108,16 +138,299 @@ pub fn tweakAddSecret(sk: SecretKey, tweak: Tweak) Error!SecretKey {
 ///   canonical tweak and returns `pk` unchanged).
 /// - Wipes the parsed tweak scalar `t` on both success and error paths.
 pub fn tweakAddPublic(pk: PublicKey, tweak: Tweak) Error!PublicKey {
-    const p = Element.decode(pk) catch return error.InvalidPublicKey;
+    var p = Element.decode(pk) catch return error.InvalidPublicKey;
+    defer p.zeroize();
     if (p.isIdentity()) return error.InvalidPublicKey;
 
     var t = Scalar.fromBytesCanonical(tweak) catch return error.InvalidTweak;
     defer t.zeroize();
 
-    const p_out = p.add(Element.scalarMulBase(t));
+    var t_elem = Element.scalarMulBase(t);
+    defer t_elem.zeroize();
+
+    var p_out = p.add(t_elem);
+    defer p_out.zeroize();
     if (p_out.isIdentity()) return error.InvalidPublicKey;
 
     return p_out.encode();
+}
+
+/// Canonical lexicographically ordered pair of Decaf448 public keys (`lo <= hi`).
+pub const OrderedPublicKeys = struct {
+    lo: PublicKey,
+    hi: PublicKey,
+};
+
+/// Validates and pairs a Decaf448 `SecretKey` with its derived `PublicKey`.
+///
+/// Shared key-pair abstraction usable across ECDH (`x448decaf`), Schnorr,
+/// BIP-32, and MuSig2* (`schnorr448`) protocols.
+pub const KeyPair = struct {
+    secret_key: SecretKey,
+    public_key: PublicKey,
+
+    /// Validates `sk` (`1 <= sk < l`) and derives `public_key = sk * G`,
+    /// wiping both the secret scalar and intermediate curve point via `defer`.
+    pub fn fromSecretKey(sk: SecretKey) Error!KeyPair {
+        var x = Scalar.fromBytesCanonical(sk) catch return error.InvalidSecretKey;
+        defer x.zeroize();
+        if (x.isZero()) return error.InvalidSecretKey;
+
+        var pk_elem = Element.scalarMulBase(x);
+        defer pk_elem.zeroize();
+
+        return .{
+            .secret_key = sk,
+            .public_key = pk_elem.encode(),
+        };
+    }
+
+    /// Reduces a 112-byte little-endian seed modulo `l` (RFC 9496 §5.4) into a
+    /// validated `KeyPair`. Returns `error.InvalidSecretKey` if the reduced
+    /// scalar is zero.
+    pub fn fromSeedWide(wide_seed: [112]u8) Error!KeyPair {
+        var s = Scalar.fromBytesWide(wide_seed);
+        defer s.zeroize();
+        if (s.isZero()) return error.InvalidSecretKey;
+
+        var pk_elem = Element.scalarMulBase(s);
+        defer pk_elem.zeroize();
+
+        return .{
+            .secret_key = s.toBytes(),
+            .public_key = pk_elem.encode(),
+        };
+    }
+
+    /// Alias for `fromSeedWide` matching `Scalar.fromBytesWide`.
+    pub const fromBytesWide = fromSeedWide;
+
+    /// Validates `self.secret_key` in `[1, l - 1]` and verifies in constant time
+    /// that `self.public_key == derivePublicKey(self.secret_key)`.
+    pub fn validate(self: *const KeyPair) Error!void {
+        var x = Scalar.fromBytesCanonical(self.secret_key) catch return error.InvalidSecretKey;
+        defer x.zeroize();
+        if (x.isZero()) return error.InvalidSecretKey;
+
+        var pk_elem = Element.scalarMulBase(x);
+        defer pk_elem.zeroize();
+
+        var expected_pk: PublicKey align(@alignOf(usize)) = pk_elem.encode();
+        defer wipeAligned(56, &expected_pk);
+        if (ctEql56Bit(&expected_pk, &self.public_key) == 0) return error.InvalidPublicKey;
+    }
+
+    /// Additively tweaks both `secret_key` and `public_key` by `tweak` in a
+    /// single constant-time pass, wiping all secret scalar and point temporaries.
+    ///
+    /// Returns `error.InvalidSecretKey` if `secret_key` is invalid or
+    /// `(secret_key + tweak) mod l == 0`, and `error.InvalidTweak` if `tweak >= l`.
+    pub fn tweakAdd(self: *const KeyPair, tweak: Tweak) Error!KeyPair {
+        var x = Scalar.fromBytesCanonical(self.secret_key) catch return error.InvalidSecretKey;
+        defer x.zeroize();
+        if (x.isZero()) return error.InvalidSecretKey;
+
+        var t = Scalar.fromBytesCanonical(tweak) catch return error.InvalidTweak;
+        defer t.zeroize();
+
+        var out = x.add(t);
+        defer out.zeroize();
+        if (out.isZero()) return error.InvalidSecretKey;
+
+        var pk_elem = Element.scalarMulBase(out);
+        defer pk_elem.zeroize();
+
+        return .{
+            .secret_key = out.toBytes(),
+            .public_key = pk_elem.encode(),
+        };
+    }
+
+    /// Constant-time equality over both `secret_key` and `public_key` with
+    /// zero short-circuit branches on either field.
+    pub fn eql(self: KeyPair, other: KeyPair) bool {
+        const sk_eq: u32 = ctEql56Bit(&self.secret_key, &other.secret_key);
+        const pk_eq: u32 = ctEql56Bit(&self.public_key, &other.public_key);
+        return @bitCast(@as(u1, @truncate(ctBarrierU32(sk_eq & pk_eq))));
+    }
+
+    /// Constant-time selection: returns `b` when `cond == 1`, `a` when `0`.
+    pub inline fn ctSelect(a: KeyPair, b: KeyPair, cond: u1) KeyPair {
+        const mask = ctMaskU32(cond);
+        var sk_out: SecretKey = undefined;
+        var pk_out: PublicKey = undefined;
+        inline for (0..14) |i| {
+            const sa = std.mem.readInt(u32, a.secret_key[i * 4 ..][0..4], .little);
+            const sb = std.mem.readInt(u32, b.secret_key[i * 4 ..][0..4], .little);
+            std.mem.writeInt(u32, sk_out[i * 4 ..][0..4], sa ^ ((sa ^ sb) & mask), .little);
+
+            const pa = std.mem.readInt(u32, a.public_key[i * 4 ..][0..4], .little);
+            const pb = std.mem.readInt(u32, b.public_key[i * 4 ..][0..4], .little);
+            std.mem.writeInt(u32, pk_out[i * 4 ..][0..4], pa ^ ((pa ^ pb) & mask), .little);
+        }
+        return .{ .secret_key = sk_out, .public_key = pk_out };
+    }
+
+    /// Constant-time in-place conditional swap of two key pairs when `swap == 1`.
+    pub inline fn ctCondSwap(a: *KeyPair, b: *KeyPair, swap: u1) void {
+        const mask = ctMaskU32(swap);
+        inline for (0..14) |i| {
+            const sa = std.mem.readInt(u32, a.secret_key[i * 4 ..][0..4], .little);
+            const sb = std.mem.readInt(u32, b.secret_key[i * 4 ..][0..4], .little);
+            const s_diff = (sa ^ sb) & mask;
+            std.mem.writeInt(u32, a.secret_key[i * 4 ..][0..4], sa ^ s_diff, .little);
+            std.mem.writeInt(u32, b.secret_key[i * 4 ..][0..4], sb ^ s_diff, .little);
+
+            const pa = std.mem.readInt(u32, a.public_key[i * 4 ..][0..4], .little);
+            const pb = std.mem.readInt(u32, b.public_key[i * 4 ..][0..4], .little);
+            const p_diff = (pa ^ pb) & mask;
+            std.mem.writeInt(u32, a.public_key[i * 4 ..][0..4], pa ^ p_diff, .little);
+            std.mem.writeInt(u32, b.public_key[i * 4 ..][0..4], pb ^ p_diff, .little);
+        }
+    }
+
+    /// Securely wipes all bytes of this `KeyPair` (`secret_key` and `public_key`)
+    /// in place using volatile writes.
+    pub fn zeroize(self: *KeyPair) void {
+        if (!@inComptime()) {
+            std.crypto.secureZero(u8, std.mem.asBytes(self));
+        }
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(KeyPair) == @sizeOf(SecretKey) + @sizeOf(PublicKey));
+}
+
+/// Naming alias matching `schnorr448`'s `Keypair`.
+pub const Keypair = KeyPair;
+
+/// Constant-time 56-byte all-zero check returning `1` iff `a.* == [0; 56]`, `0` otherwise.
+pub inline fn ctIsZero56Bit(a: *const [56]u8) u1 {
+    var acc: u32 = 0;
+    inline for (0..14) |i| {
+        acc |= std.mem.readInt(u32, a[i * 4 ..][0..4], .little);
+    }
+    const non_zero: u32 = (acc | (0 -% acc)) >> 31;
+    return @truncate(ctBarrierU32(non_zero ^ 1));
+}
+
+/// Checks whether a 56-byte buffer is all zeros in constant time.
+pub inline fn ctIsZero56(a: [56]u8) bool {
+    return @bitCast(ctIsZero56Bit(&a));
+}
+
+/// Constant-time 56-byte equality returning `1` iff `a.* == b.*`, `0` otherwise.
+pub inline fn ctEql56Bit(a: *const [56]u8, b: *const [56]u8) u1 {
+    var diff: u32 = 0;
+    inline for (0..14) |i| {
+        const wa = std.mem.readInt(u32, a[i * 4 ..][0..4], .little);
+        const wb = std.mem.readInt(u32, b[i * 4 ..][0..4], .little);
+        diff |= wa ^ wb;
+    }
+    const non_zero: u32 = (diff | (0 -% diff)) >> 31;
+    return @truncate(ctBarrierU32(non_zero ^ 1));
+}
+
+/// Compares two 56-byte buffers in constant time without short-circuit branching.
+pub inline fn ctEql56(a: [56]u8, b: [56]u8) bool {
+    return @bitCast(ctEql56Bit(&a, &b));
+}
+
+/// Constant-time unsigned lexicographical (`big-endian` byte order) `<` check
+/// over 56-byte arrays: returns `1` iff `a.* < b.*`, `0` otherwise.
+pub inline fn ctLessThan56(a: *const [56]u8, b: *const [56]u8) u1 {
+    var borrow: u64 = 0;
+    comptime var i: usize = 14;
+    inline while (i > 0) {
+        i -= 1;
+        const wa: u64 = std.mem.readInt(u32, a[i * 4 ..][0..4], .big);
+        const wb: u64 = std.mem.readInt(u32, b[i * 4 ..][0..4], .big);
+        const diff: u64 = wa -% wb -% borrow;
+        borrow = (diff >> 63) & 1;
+    }
+    return @truncate(ctBarrierU32(@truncate(borrow)));
+}
+
+/// Constant-time 56-byte selection: returns `b.*` when `cond == 1`, `a.*` when `0`.
+pub inline fn ctSelect56(a: *const [56]u8, b: *const [56]u8, cond: u1) [56]u8 {
+    const mask = ctMaskU32(cond);
+    var out: [56]u8 = undefined;
+    inline for (0..14) |i| {
+        const wa = std.mem.readInt(u32, a[i * 4 ..][0..4], .little);
+        const wb = std.mem.readInt(u32, b[i * 4 ..][0..4], .little);
+        std.mem.writeInt(u32, out[i * 4 ..][0..4], wa ^ ((wa ^ wb) & mask), .little);
+    }
+    return out;
+}
+
+/// Constant-time in-place conditional swap of two 56-byte buffers when `swap == 1`.
+pub inline fn ctCondSwap56(a: *[56]u8, b: *[56]u8, swap: u1) void {
+    const mask = ctMaskU32(swap);
+    inline for (0..14) |i| {
+        const wa = std.mem.readInt(u32, a[i * 4 ..][0..4], .little);
+        const wb = std.mem.readInt(u32, b[i * 4 ..][0..4], .little);
+        const diff = (wa ^ wb) & mask;
+        std.mem.writeInt(u32, a[i * 4 ..][0..4], wa ^ diff, .little);
+        std.mem.writeInt(u32, b[i * 4 ..][0..4], wb ^ diff, .little);
+    }
+}
+
+/// Branchlessly orders two 56-byte public keys in ascending unsigned
+/// byte-lexicographical order (`lo <= hi`, `a[0]` most significant).
+///
+/// Uses `ctLessThan56` across 14 big-endian `u32` words and double-barriered
+/// `ctMaskU32` selection so neither branches nor memory addresses depend on
+/// the public-key bytes (matching `x448decaf` and BIP-0327 `KeySort`).
+pub fn orderPublicKeys(a: PublicKey, b: PublicKey) OrderedPublicKeys {
+    const mask = ctMaskU32(ctLessThan56(&b, &a));
+    var lo: PublicKey = undefined;
+    var hi: PublicKey = undefined;
+    inline for (0..14) |j| {
+        const aw = std.mem.readInt(u32, a[j * 4 ..][0..4], .little);
+        const bw = std.mem.readInt(u32, b[j * 4 ..][0..4], .little);
+        const diff = (aw ^ bw) & mask;
+        std.mem.writeInt(u32, lo[j * 4 ..][0..4], aw ^ diff, .little);
+        std.mem.writeInt(u32, hi[j * 4 ..][0..4], bw ^ diff, .little);
+    }
+    return .{ .lo = lo, .hi = hi };
+}
+
+/// Sorts `pubkeys` in-place in ascending unsigned byte-lexicographical order
+/// (compatible with BIP-0327 `KeySort`) in constant time using Batcher's
+/// non-recursive odd-even merge sort.
+///
+/// Zero heap allocation, zero recursion; loop bounds and memory addresses
+/// depend strictly on `pubkeys.len`, never on public-key bytes.
+pub fn sortPublicKeys(pubkeys: []PublicKey) void {
+    const n = pubkeys.len;
+    if (n < 2) return;
+
+    // Knuth TAOCP Vol. 3, §5.2.2 Algorithm M (Batcher's odd-even merge sort).
+    const top_bit: usize = @as(usize, 1) << @intCast(@bitSizeOf(usize) - 1 - @clz(n - 1));
+    var p: usize = top_bit;
+    while (p > 0) : (p >>= 1) {
+        var q: usize = top_bit;
+        var r: usize = 0;
+        var d: usize = p;
+        while (true) {
+            for (0..n - d) |i| {
+                if ((i & p) == r) {
+                    const swap = ctLessThan56(&pubkeys[i + d], &pubkeys[i]);
+                    ctCondSwap56(&pubkeys[i], &pubkeys[i + d], swap);
+                }
+            }
+            if (q == p) break;
+            d = q - p;
+            q >>= 1;
+            r = p;
+        }
+    }
+}
+
+/// Securely wipes all internal coordinate limbs of an opaque Decaf448 `Element`.
+pub inline fn zeroizeElement(elem: *Element) void {
+    elem.zeroize();
 }
 
 // ============================================================================
@@ -592,4 +905,202 @@ test "constant-time taint check with timing_safe classify/declassify" {
     try testing.expectEqual(expected_tweaked_sk, tweaked_sk);
     try testing.expectEqual(expected_tweaked_pk, tweaked_pk);
     try testing.expectEqual(try derivePublicKey(tweaked_sk), tweaked_pk);
+}
+
+test "KeyPair construction, tweaking, ordering, sorting, and zeroize" {
+    var seed_a: [112]u8 = undefined;
+    var seed_b: [112]u8 = undefined;
+    for (0..112) |i| {
+        seed_a[i] = @truncate(i * 53 + 17);
+        seed_b[i] = @truncate(i * 97 + 41);
+    }
+
+    var kp_a = try KeyPair.fromSeedWide(seed_a);
+    defer kp_a.zeroize();
+    var kp_b = try Keypair.fromBytesWide(seed_b);
+    defer kp_b.zeroize();
+
+    try kp_a.validate();
+    try kp_b.validate();
+    try testing.expectEqual(try derivePublicKey(kp_a.secret_key), kp_a.public_key);
+    try testing.expect(kp_a.eql(try KeyPair.fromSecretKey(kp_a.secret_key)));
+    try testing.expect(!kp_a.eql(kp_b));
+
+    // Reject near-tampered cached public key and mismatching fields in eql.
+    var tampered = kp_a;
+    defer tampered.zeroize();
+    tampered.public_key[55] ^= 0x02;
+    try testing.expectError(error.InvalidPublicKey, tampered.validate());
+    try testing.expect(!kp_a.eql(tampered));
+
+    var same_pk_diff_sk = kp_a;
+    defer same_pk_diff_sk.zeroize();
+    same_pk_diff_sk.secret_key = kp_b.secret_key;
+    try testing.expect(!kp_a.eql(same_pk_diff_sk));
+
+    // Constant-time KeyPair selection and conditional swap.
+    try testing.expect(KeyPair.ctSelect(kp_a, kp_b, 0).eql(kp_a));
+    try testing.expect(KeyPair.ctSelect(kp_a, kp_b, 1).eql(kp_b));
+    var swap_kp1 = kp_a;
+    defer swap_kp1.zeroize();
+    var swap_kp2 = kp_b;
+    defer swap_kp2.zeroize();
+    KeyPair.ctCondSwap(&swap_kp1, &swap_kp2, 0);
+    try testing.expect(swap_kp1.eql(kp_a) and swap_kp2.eql(kp_b));
+    KeyPair.ctCondSwap(&swap_kp1, &swap_kp2, 1);
+    try testing.expect(swap_kp1.eql(kp_b) and swap_kp2.eql(kp_a));
+
+    // Reject zero wide seed and invalid secret keys.
+    try testing.expectError(error.InvalidSecretKey, KeyPair.fromSeedWide(@splat(0)));
+    try testing.expectError(error.InvalidSecretKey, KeyPair.fromSecretKey(scalar_zero));
+    try testing.expectError(error.InvalidSecretKey, KeyPair.fromSecretKey(scalar_l));
+
+    // Tweaking preserves public key homomorphism and rejects cancellation.
+    const tweak = deterministicScalarBytes(23, 11, 0x1F);
+    var kp_tweaked = try kp_a.tweakAdd(tweak);
+    defer kp_tweaked.zeroize();
+    try testing.expectEqual(try tweakAddPublic(kp_a.public_key, tweak), kp_tweaked.public_key);
+
+    const x = try Scalar.fromBytesCanonical(kp_a.secret_key);
+    try testing.expectError(error.InvalidSecretKey, kp_a.tweakAdd(x.neg().toBytes()));
+
+    // Branchless orderPublicKeys matches sortPublicKeys and std.mem.order.
+    const ord_ab = orderPublicKeys(kp_a.public_key, kp_b.public_key);
+    const ord_ba = orderPublicKeys(kp_b.public_key, kp_a.public_key);
+    try testing.expectEqual(ord_ab.lo, ord_ba.lo);
+    try testing.expectEqual(ord_ab.hi, ord_ba.hi);
+    try testing.expect(std.mem.order(u8, &ord_ab.lo, &ord_ab.hi) != .gt);
+
+    var list = [_]PublicKey{
+        rfc9496_generator_multiples[3],
+        rfc9496_generator_multiples[1],
+        rfc9496_generator_multiples[2],
+    };
+    sortPublicKeys(&list);
+    try testing.expect(std.mem.order(u8, &list[0], &list[1]) != .gt);
+    try testing.expect(std.mem.order(u8, &list[1], &list[2]) != .gt);
+
+    // Zeroize wipes secret_key and public_key, and zeroizeElement wipes Element bytes.
+    kp_tweaked.zeroize();
+    try testing.expectEqual(scalar_zero, kp_tweaked.secret_key);
+    try testing.expectEqual(scalar_zero, kp_tweaked.public_key);
+    var elem = Element.generator;
+    zeroizeElement(&elem);
+    for (std.mem.asBytes(&elem)) |b| {
+        try testing.expectEqual(@as(u8, 0), b);
+    }
+}
+
+test "constant-time 56-byte equality, zero check, lexicographical order, select, and swap" {
+    try testing.expect(ctIsZero56(@splat(0)));
+    try testing.expect(!ctIsZero56(@splat(0x55)));
+
+    var a: [56]u8 = @splat(0x55);
+    var b: [56]u8 = @splat(0x55);
+    try testing.expect(ctEql56(a, b));
+    try testing.expectEqual(@as(u1, 1), ctEql56Bit(&a, &b));
+    try testing.expectEqual(@as(u1, 0), ctLessThan56(&a, &b));
+    try testing.expectEqual(@as(u1, 0), ctLessThan56(&b, &a));
+
+    // Check every byte position and single-bit boundary (including 0x00 vs 0xFF).
+    for (0..56) |pos| {
+        var nz: [56]u8 = @splat(0);
+        for (0..8) |bit| {
+            nz[pos] = @as(u8, 1) << @intCast(bit);
+            try testing.expect(!ctIsZero56(nz));
+        }
+
+        a = @splat(0x80);
+        b = @splat(0x80);
+        a[pos] = 0x7f;
+        b[pos] = 0x80;
+        if (pos + 1 < 56) {
+            a[55] = 0xff;
+            b[55] = 0x00;
+        }
+        try testing.expect(!ctEql56(a, b));
+        try testing.expectEqual(@as(u1, 1), ctLessThan56(&a, &b));
+        try testing.expectEqual(@as(u1, 0), ctLessThan56(&b, &a));
+
+        const ord_ab = orderPublicKeys(a, b);
+        const ord_ba = orderPublicKeys(b, a);
+        try testing.expectEqual(a, ord_ab.lo);
+        try testing.expectEqual(b, ord_ab.hi);
+        try testing.expectEqual(a, ord_ba.lo);
+        try testing.expectEqual(b, ord_ba.hi);
+
+        try testing.expectEqualSlices(u8, &a, &ctSelect56(&a, &b, 0));
+        try testing.expectEqualSlices(u8, &b, &ctSelect56(&a, &b, 1));
+
+        var x = a;
+        var y = b;
+        ctCondSwap56(&x, &y, 0);
+        try testing.expectEqualSlices(u8, &a, &x);
+        try testing.expectEqualSlices(u8, &b, &y);
+        ctCondSwap56(&x, &y, 1);
+        try testing.expectEqualSlices(u8, &b, &x);
+        try testing.expectEqualSlices(u8, &a, &y);
+    }
+
+    // Borrow propagation across every 32-bit word boundary in ctLessThan56 / orderPublicKeys.
+    for (0..13) |w| {
+        a = @splat(0x55);
+        b = @splat(0x55);
+        std.mem.writeInt(u32, a[w * 4 ..][0..4], 0x7FFF_FFFF, .big);
+        std.mem.writeInt(u32, b[w * 4 ..][0..4], 0x8000_0000, .big);
+        std.mem.writeInt(u32, a[(w + 1) * 4 ..][0..4], 0xFFFF_FFFF, .big);
+        std.mem.writeInt(u32, b[(w + 1) * 4 ..][0..4], 0x0000_0000, .big);
+
+        try testing.expectEqual(@as(u1, 1), ctLessThan56(&a, &b));
+        try testing.expectEqual(@as(u1, 0), ctLessThan56(&b, &a));
+        const ab = orderPublicKeys(a, b);
+        const ba = orderPublicKeys(b, a);
+        try testing.expectEqual(a, ab.lo);
+        try testing.expectEqual(b, ab.hi);
+        try testing.expectEqual(a, ba.lo);
+        try testing.expectEqual(b, ba.hi);
+    }
+
+    // Word-aligned wipe clears all bytes.
+    var aligned_buf: [56]u8 align(@alignOf(usize)) = @splat(0xA5);
+    wipeAligned(56, &aligned_buf);
+    try testing.expect(ctIsZero56(aligned_buf));
+}
+
+test "oblivious sortPublicKeys matches lexicographical order across sizes 0..33 and duplicates" {
+    const refLessThan = struct {
+        fn lt(_: void, lhs: PublicKey, rhs: PublicKey) bool {
+            return std.mem.order(u8, &lhs, &rhs) == .lt;
+        }
+    }.lt;
+
+    var empty: [0]PublicKey = .{};
+    sortPublicKeys(&empty);
+
+    var buf_actual: [33]PublicKey = undefined;
+    var buf_expect: [33]PublicKey = undefined;
+
+    for (1..34) |n| {
+        // 1. Pseudo-random keys with intentional collisions and shared prefixes.
+        for (0..n) |i| {
+            for (0..56) |b_idx| {
+                buf_actual[i][b_idx] = @as(u8, @truncate(b_idx)) *% @as(u8, @truncate(i * 37 + 11)) +% @as(u8, @truncate(n * 19 + i * 7));
+            }
+            if (i >= 2 and i % 3 == 0) {
+                buf_actual[i] = buf_actual[i / 2]; // exact duplicate
+            } else if (i >= 1 and i % 4 == 1) {
+                buf_actual[i] = buf_actual[i - 1];
+                buf_actual[i][55] ^= 0x01; // differ only in LSB
+            }
+        }
+        @memcpy(buf_expect[0..n], buf_actual[0..n]);
+        sortPublicKeys(buf_actual[0..n]);
+        std.mem.sort(PublicKey, buf_expect[0..n], {}, refLessThan);
+        for (0..n) |i| try testing.expectEqual(buf_expect[i], buf_actual[i]);
+
+        // 2. Strictly reverse-sorted input.
+        for (0..n) |i| buf_actual[i] = buf_expect[n - 1 - i];
+        sortPublicKeys(buf_actual[0..n]);
+        for (0..n) |i| try testing.expectEqual(buf_expect[i], buf_actual[i]);
+    }
 }

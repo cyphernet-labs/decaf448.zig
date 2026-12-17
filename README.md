@@ -3,7 +3,7 @@
 *__NB: The library has not undergone a full audit yet; use it at your own risks.
 It is strictly advised against using the library in any production system.__*
 
-A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a memory-safe **[Gig](https://gig-lang.org)** implementation with structured concurrency and stackful coroutines (`gig/`), a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), and a typed Python package (`decaf448`).
+A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a memory-safe **[Gig](https://gig-lang.org)** implementation with structured concurrency and stackful coroutines (`gig/`), a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), a typed Python package (`decaf448`), a **Swift 6** package (`swift/`), a zero-dependency **JavaScript / TypeScript WebAssembly** package (`js/`), and a **Kotlin / JVM 22+ Project Panama FFM** package (`kotlin/`).
 
 Designed for security-critical systems and bare-metal embedded targets:
 
@@ -41,8 +41,8 @@ src/scalar.zig ─┴───────────────────�
 | `src/field.zig` | 553 | 308 | Goldilocks field $\mathbb{F}_p$ (`[16]u32`, limb-pair schoolbook `mul`/`sq`, parallel `carryHop32`/`carryPairs`, `powP34`) |
 | `src/scalar.zig` | 351 | 219 | Scalar field $\mathbb{Z}_\ell$ (`[14]u32`, unrolled 3-round 28-limb Solinas reduction) |
 | `src/decaf448.zig` | 638 | 403 | Complete Edwards448 ops, signed 4-bit CT `scalarMul`, `comptime` `BASE_TABLE` `scalarMulBase`, RFC 9496 `Element` |
-| `src/keys.zig` | 121 | 48 | `SecretKey` / `PublicKey` validation, `derivePublicKey`, `tweakAddSecret`/`Public` |
-| `src/root.zig` | 57 | 16 | Pure-Zig public module re-exports + `zeroize` (zero C `export fn` symbols) |
+| `src/keys.zig` | 435 | 252 | `SecretKey` / `PublicKey` / `KeyPair`, `derivePublicKey`, `tweakAdd*`, 56B CT helpers, oblivious `sortPublicKeys`, `wipeAligned` |
+| `src/root.zig` | 111 | 30 | Pure-Zig public module re-exports + `zeroize` (zero C `export fn` symbols) |
 | `src/c_api.zig` | 461 | 291 | 21 `callconv(.c)` exports, ABI assertions, null & aliasing guards, wiping |
 | `include/decaf448.h` | 347 | 101 | Standalone freestanding C99/C11/C++ header (`<stddef.h>`, `<stdint.h>` only) |
 | **Total (`src/*.zig`)** | **2,181** | **1,285** | *(Plus 2,847 lines of inline unit, RFC 9496 vector, ABI, and taint tests)* |
@@ -198,6 +198,71 @@ uv tool run maturin develop --uv
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+### Swift 6 Package (`swift/` — `Decaf448`)
+
+The [`swift/`](swift/README.md) directory provides a zero-dependency **Swift 6** package (`import Decaf448`) with typed `throws(Decaf448Error)`, `Sendable` types, `SecretBox<T>` automatic `decaf448_zeroize` cleanup on `deinit`, `KeyPair` (`Keypair` alias), `PublicKey.order` / `PublicKey.sort`, and reusable constant-time & hex helpers:
+
+```swift
+import Decaf448
+
+let kp = try KeyPair.fromWideBytes([UInt8](repeating: 0x42, count: wideScalarLength))
+let tweak = try Tweak.fromWideBytes([UInt8](repeating: 0x07, count: wideScalarLength))
+let childKp = try kp.tweakAdd(tweak)
+assert(childKp.publicKey == (try kp.publicKey.tweakAdd(tweak)))
+```
+
+Run tests or stage a zero-Zig multi-platform `.artifactbundle`:
+
+```sh
+(cd swift && swift test)
+./swift/scripts/package.sh --version 0.2.0
+```
+
+### JavaScript / TypeScript Package (`js/` — `decaf448` via WebAssembly)
+
+The [`js/`](js/README.md) directory provides a zero-dependency ES module + TypeScript (`.d.ts`) package backed by a stripped, zero-import `wasm32-freestanding` WebAssembly build of `libdecaf448` (`wasm/decaf448.wasm`), plus reusable `./wasm` (`createWasmRuntime`, `ScratchArena`, `defLayout`) primitives for downstream Decaf448 protocol packages:
+
+```js
+import { KeyPair, Tweak } from 'decaf448';
+
+using kp = KeyPair.fromWideBytes(new Uint8Array(112).fill(0x42));
+using tweak = Tweak.fromWideBytes(new Uint8Array(112).fill(0x07));
+using childKp = kp.tweakAdd(tweak);
+console.assert(childKp.publicKey().equals(kp.publicKey().tweakAdd(tweak)));
+```
+
+Run Node tests and dry-run packaging:
+
+```sh
+cd js
+npm test
+npm pack --dry-run
+```
+
+### Kotlin / JVM 22+ Package (`kotlin/` — `io.cyphernet:decaf448` via Project Panama)
+
+The [`kotlin/`](kotlin/README.md) directory provides a zero-dependency **Kotlin / JVM 22+** library bound to `libdecaf448` via the Java Foreign Function & Memory API (`java.lang.foreign.*`), with off-heap `SecretSegment` (`Arena.ofShared()` + `Cleaner` + `decaf448_zeroize`), `Linker.Option.critical(true)` zero-copy heap `ByteArray` wiping, and reusable `Decaf448Layouts` & `Decaf448Native` helpers:
+
+```kotlin
+import io.cyphernet.decaf448.KeyPair
+import io.cyphernet.decaf448.Tweak
+
+KeyPair.fromWideBytes(ByteArray(112) { 0x42 }).use { kp ->
+    Tweak.fromWideBytes(ByteArray(112) { 0x07 }).use { tweak ->
+        kp.tweakAdd(tweak).use { childKp ->
+            check(childKp.publicKey() == kp.publicKey().tweakAdd(tweak))
+        }
+    }
+}
+```
+
+Run tests or build a 6-platform Maven Central Portal `.zip` bundle:
+
+```sh
+./kotlin/scripts/test.sh
+./kotlin/scripts/package-maven.sh
+```
+
 ### Gig Package (`gig/` — Memory-Safe + Stackful Coroutines)
 
 The [`gig/`](gig/README.md) directory provides a complete standalone implementation in **[Gig](https://gig-lang.org)** ([`UBIDECO/gig`](https://github.com/UBIDECO/gig)) with zero `var` / `&mut`, affine `unique` secret types (`SecretKey`, `Tweak`, `SecretScalar`) that wipe themselves automatically on scope exit (`deinit`), `freeze` deep immutability, lexical `region` arenas, and structured concurrency (`scope`, `spawn`, `join`) over cooperative stackful coroutines (`std.Io.FiberBackend`) or OS threads (`std.Io.Threaded`) without `async` function coloring:
@@ -347,14 +412,15 @@ Compare every formula line-for-line against RFC 9496:
    - Verify `selectCached8` and `selectAffine8` pass `|d_k|` through `ctBarrierU32`, unconditionally scan all 8 table entries (`1..8`) on every window, and take every per-entry mask from `ctEqMask`, whose result also passes through the volatile barrier, followed by constant-time `condNeg(sign)` — zero secret-dependent memory addresses or branches. The barrier on the mask itself is load-bearing: when the compiler can see that a mask is all-zeros / all-ones it may lower `sel ^ (mask & (sel ^ table[j]))` to a conditional copy, i.e. to branches or address selection on the secret digit (observed with LLVM on x86-64, RISC-V, and several AArch64 tunings).
    - Verify `BASE_TABLE` is derived purely at `comptime` from `Element.generator` (`BASE_TABLE[b][j-1] = j * 2^(56*b) * G`) and batch-normalized to $Z = 1$, and that `digits` and `sel` are wiped via `defer`.
 
-#### Phase 5 — Keys, Additive Tweaking & Pure-Zig Boundary: `src/keys.zig` (121 lines, 48 SLOC) & `src/root.zig` (57 lines, 16 SLOC)
+#### Phase 5 — Keys, Additive Tweaking & Pure-Zig Boundary: `src/keys.zig` & `src/root.zig`
 
 1. **Key & tweak domain checks (`src/keys.zig`)**:
    - `SecretKey`: must reject `0` and `>= l` (`error.InvalidSecretKey`).
    - `PublicKey`: must reject invalid Decaf448 encodings **and** the all-zero identity element (`error.InvalidPublicKey`).
    - `Tweak`: must reject `>= l` (`error.InvalidTweak`), while allowing `t == 0` as the identity tweak.
-   - **Tweak cancellation**: Confirm `tweakAddSecret(sk, l - sk)` rejects a zero result (`error.InvalidSecretKey`), and `tweakAddPublic(pk, l - sk)` rejects an identity result (`error.InvalidPublicKey`).
-2. **Wiping & exports**: Confirm every parsed `Scalar` in `src/keys.zig` has an immediate `defer ...zeroize()`, and confirm `src/root.zig` contains **zero** `export` declarations.
+   - **Tweak cancellation**: Confirm `tweakAddSecret(sk, l - sk)` and `KeyPair.tweakAdd(l - sk)` reject a zero result (`error.InvalidSecretKey`), and `tweakAddPublic(pk, l - sk)` rejects an identity result (`error.InvalidPublicKey`).
+2. **Constant-time 56-byte helpers & oblivious sorting**: Confirm `ctMaskU32` / `ctMaskU8` route both `cond` and `0 -% c` through `ctBarrierU32`, `KeyPair.eql` combines 14-word comparisons with bitwise `&` (never short-circuit `and`), and `sortPublicKeys` uses Batcher's non-recursive odd-even merge sort (`ctLessThan56` + `ctCondSwap56`) with loop bounds and memory addresses depending strictly on `pubkeys.len`.
+3. **Wiping & exports**: Confirm every parsed `Scalar`, intermediate `Element`, and word-aligned staging buffer (`wipeAligned`) in `src/keys.zig` has an immediate `defer` wipe, and confirm `src/root.zig` contains **zero** `export` declarations.
 
 #### Phase 6 — C ABI & Header Parity: `include/decaf448.h` & `src/c_api.zig` (lines 1–463, 288 SLOC)
 
@@ -452,4 +518,5 @@ Auditors and integrators should evaluate the exact security boundary of this lib
 ## References
 
 - [RFC 9496: The ristretto255 and decaf448 Groups](https://www.rfc-editor.org/rfc/rfc9496)
+- [Multi-Language Release & Publishing Guide](docs/publishing.md)
 - [Architecture & Implementation Plan](docs/plan.md)

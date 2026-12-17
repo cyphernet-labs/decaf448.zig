@@ -2,6 +2,12 @@ import unittest
 
 import decaf448
 from decaf448 import (
+    ELEMENT_LEN,
+    PUBLIC_KEY_LEN,
+    SCALAR_LEN,
+    SECRET_KEY_LEN,
+    TWEAK_LEN,
+    WIDE_SCALAR_LEN,
     Decaf448Error,
     Element,
     InvalidElementError,
@@ -9,10 +15,17 @@ from decaf448 import (
     InvalidScalarError,
     InvalidSecretKeyError,
     InvalidTweakError,
+    KeyPair,
+    Keypair,
     PublicKey,
     Scalar,
     SecretKey,
     Tweak,
+    ct_eq,
+    ct_is_zero,
+    order_public_keys,
+    sort_public_keys,
+    zeroize,
 )
 
 GROUP_ORDER_L = (
@@ -129,7 +142,14 @@ class TestDecaf448(unittest.TestCase):
         self.assertEqual(PublicKey.LEN, 56)
         self.assertEqual(Tweak.LEN, 56)
         self.assertEqual(Tweak.WIDE_LEN, 112)
-        self.assertEqual(decaf448.__version__, "0.1.0")
+        self.assertEqual(SCALAR_LEN, 56)
+        self.assertEqual(WIDE_SCALAR_LEN, 112)
+        self.assertEqual(ELEMENT_LEN, 56)
+        self.assertEqual(SECRET_KEY_LEN, 56)
+        self.assertEqual(PUBLIC_KEY_LEN, 56)
+        self.assertEqual(Tweak.LEN, TWEAK_LEN)
+        self.assertIs(Keypair, KeyPair)
+        self.assertEqual(decaf448.__version__, "0.2.0")
 
         self.assertTrue(issubclass(Decaf448Error, ValueError))
         for sub in (
@@ -304,6 +324,48 @@ class TestDecaf448(unittest.TestCase):
             child_sk.public_key()
         with self.assertRaises(InvalidSecretKeyError):
             bytes(child_sk)
+
+    def test_keypair_ordering_context_managers_and_helpers(self) -> None:
+        kp_a = KeyPair.from_bytes_wide(bytes([0x33]) * 112)
+        kp_b = Keypair.from_wide_bytes(bytes([0x77]) * 112)
+        self.assertEqual(repr(kp_a), "KeyPair([REDACTED])")
+        self.assertEqual(kp_a.secret_key().public_key(), kp_a.public_key())
+        self.assertEqual(kp_a.secret_key().key_pair(), kp_a)
+        self.assertEqual(kp_a.secret_key().keypair(), kp_a)
+        self.assertEqual(KeyPair.from_secret_key(kp_a.secret_key()), kp_a)
+        self.assertEqual(KeyPair.from_secret_key(bytes(kp_a.secret_key())), kp_a)
+        self.assertEqual(KeyPair.from_hex(kp_a.secret_key().to_hex()), kp_a)
+
+        with Tweak.from_wide_bytes(bytes([0x19]) * 112) as tw:
+            tweaked = kp_a.tweak_add(tw)
+            self.assertEqual(tweaked.public_key(), kp_a.public_key().tweak_add(tw))
+        self.assertTrue(tw.is_zero())
+
+        lo1, hi1 = order_public_keys(kp_a.public_key(), kp_b.public_key())
+        lo2, hi2 = order_public_keys(kp_b.public_key(), kp_a.public_key())
+        self.assertEqual((lo1, hi1), (lo2, hi2))
+        self.assertLessEqual(lo1, hi1)
+
+        pks = [
+            PublicKey.from_bytes(RFC9496_B1_MULTIPLES[3]),
+            PublicKey.from_bytes(RFC9496_B1_MULTIPLES[1]),
+            PublicKey.from_bytes(RFC9496_B1_MULTIPLES[2]),
+        ]
+        sorted_pks = sort_public_keys(pks)
+        self.assertEqual(sorted_pks, sorted(pks))
+
+        buf = bytearray(b"\xaa" * 16)
+        self.assertFalse(ct_is_zero(buf))
+        self.assertTrue(ct_eq(buf, b"\xaa" * 16))
+        self.assertFalse(ct_eq(buf, b"\xab" * 16))
+        zeroize(buf)
+        self.assertTrue(ct_is_zero(buf))
+
+        with kp_a.clone() as temp_kp:
+            self.assertEqual(temp_kp, kp_a)
+        self.assertEqual(repr(temp_kp), "KeyPair([ZEROIZED])")
+        with self.assertRaises(InvalidSecretKeyError):
+            temp_kp.secret_key()
 
 
 if __name__ == "__main__":

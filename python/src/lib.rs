@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use core::str::FromStr;
+use std::borrow::Cow;
 
 use decaf448 as core_decaf;
 use pyo3::create_exception;
@@ -75,12 +76,30 @@ fn extract_tweak(obj: &Bound<'_, PyAny>) -> PyResult<core_decaf::Tweak> {
     if let Ok(tw) = obj.extract::<PyRef<'_, Tweak>>() {
         return Ok(tw.0.clone());
     }
-    if let Ok(raw) = obj.extract::<&[u8]>() {
-        return core_decaf::Tweak::from_slice(raw)
+    if let Ok(raw) = obj.extract::<Cow<'_, [u8]>>() {
+        return core_decaf::Tweak::from_slice(&raw)
             .map_err(|e| map_domain_error(e, InvalidTweakError::new_err));
     }
     Err(PyTypeError::new_err(
         "tweak must be a decaf448.Tweak or 56-byte bytes-like object",
+    ))
+}
+
+fn extract_secret_key(obj: &Bound<'_, PyAny>) -> PyResult<core_decaf::SecretKey> {
+    if let Ok(sk) = obj.extract::<PyRef<'_, SecretKey>>() {
+        return Ok(sk.inner()?.clone());
+    }
+    if obj.is_instance_of::<PublicKey>() {
+        return Err(PyTypeError::new_err(
+            "expected decaf448.SecretKey or 56-byte bytes-like object, got decaf448.PublicKey",
+        ));
+    }
+    if let Ok(raw) = obj.extract::<Cow<'_, [u8]>>() {
+        return core_decaf::SecretKey::from_slice(&raw)
+            .map_err(|e| map_domain_error(e, InvalidSecretKeyError::new_err));
+    }
+    Err(PyTypeError::new_err(
+        "secret key must be a decaf448.SecretKey or 56-byte bytes-like object",
     ))
 }
 
@@ -134,6 +153,12 @@ impl Scalar {
         core_decaf::Scalar::from_slice_wide(data)
             .map(Self)
             .map_err(|e| map_domain_error(e, InvalidScalarError::new_err))
+    }
+
+    /// Alias for `Scalar.from_bytes_wide`.
+    #[classmethod]
+    fn from_wide_bytes(cls: &Bound<'_, PyType>, data: &[u8]) -> PyResult<Self> {
+        Self::from_bytes_wide(cls, data)
     }
 
     /// Parses a canonical scalar from a 112-character hexadecimal string.
@@ -190,6 +215,24 @@ impl Scalar {
     /// Explicitly overwrites this scalar with `0` in memory.
     fn zeroize(&mut self) {
         self.0.zeroize();
+    }
+
+    /// Returns an independent copy of this scalar.
+    fn clone(&self) -> Self {
+        <Self as Clone>::clone(self)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) {
+        self.zeroize();
     }
 
     fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
@@ -250,8 +293,8 @@ impl Scalar {
 }
 
 /// Canonical RFC 9496 Decaf448 prime-order elliptic curve group element.
-#[pyclass(module = "decaf448", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[pyclass(module = "decaf448", frozen, eq, ord, hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Element(core_decaf::Element);
 
 #[pymethods]
@@ -467,6 +510,16 @@ impl SecretKey {
         Ok(PublicKey(self.inner()?.public_key()))
     }
 
+    /// Bundles a copy of this secret key with its precomputed `PublicKey`.
+    fn key_pair(&self) -> PyResult<KeyPair> {
+        Ok(KeyPair(Some(self.inner()?.key_pair())))
+    }
+
+    /// Alias for `SecretKey.key_pair`.
+    fn keypair(&self) -> PyResult<KeyPair> {
+        self.key_pair()
+    }
+
     /// Computes the additively tweaked secret key `(self + tweak) mod l`.
     fn tweak_add(&self, tweak: &Bound<'_, PyAny>) -> PyResult<Self> {
         let sk = self.inner()?;
@@ -501,6 +554,24 @@ impl SecretKey {
         }
     }
 
+    /// Returns an independent copy of this secret key.
+    fn clone(&self) -> PyResult<Self> {
+        Ok(Self(Some(self.inner()?.clone())))
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) {
+        self.zeroize();
+    }
+
     fn __bytes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         self.to_bytes(py)
     }
@@ -533,8 +604,8 @@ impl SecretKey {
 }
 
 /// Canonical 56-byte RFC 9496 Decaf448 public key (`P = sk * G != I`).
-#[pyclass(module = "decaf448", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[pyclass(module = "decaf448", frozen, eq, ord, hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PublicKey(core_decaf::PublicKey);
 
 #[pymethods]
@@ -580,6 +651,12 @@ impl PublicKey {
         core_decaf::PublicKey::from_element(elem.0)
             .map(Self)
             .map_err(map_error)
+    }
+
+    /// Alias for `PublicKey.from_element`.
+    #[classmethod]
+    fn try_from_element(cls: &Bound<'_, PyType>, elem: &Element) -> PyResult<Self> {
+        Self::from_element(cls, elem)
     }
 
     /// Returns this public key as a Decaf448 group `Element`.
@@ -675,6 +752,12 @@ impl Tweak {
             .map_err(|e| map_domain_error(e, InvalidTweakError::new_err))
     }
 
+    /// Alias for `Tweak.from_bytes_wide`.
+    #[classmethod]
+    fn from_wide_bytes(cls: &Bound<'_, PyType>, data: &[u8]) -> PyResult<Self> {
+        Self::from_bytes_wide(cls, data)
+    }
+
     /// Parses a `Tweak` from a 112-character hexadecimal string.
     #[classmethod]
     fn from_hex(_cls: &Bound<'_, PyType>, hex_str: &str) -> PyResult<Self> {
@@ -714,6 +797,24 @@ impl Tweak {
         self.0.zeroize();
     }
 
+    /// Returns an independent copy of this tweak.
+    fn clone(&self) -> Self {
+        <Self as Clone>::clone(self)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) {
+        self.zeroize();
+    }
+
     fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         self.to_bytes(py)
     }
@@ -739,9 +840,179 @@ impl Tweak {
     }
 }
 
+/// Validated Decaf448 key pair bundling a `SecretKey` and its derived `PublicKey`.
+///
+/// Automatically zeroized in memory when dropped or explicitly via `KeyPair.zeroize()`.
+#[pyclass(module = "decaf448", eq)]
+#[derive(Clone)]
+pub struct KeyPair(Option<core_decaf::KeyPair>);
+
+impl PartialEq for KeyPair {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[pymethods]
+impl KeyPair {
+    /// Constructs a `KeyPair` from a `SecretKey` or 56 canonical secret key bytes.
+    #[classmethod]
+    fn from_secret_key(_cls: &Bound<'_, PyType>, sk: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let secret = extract_secret_key(sk)?;
+        Ok(Self(Some(core_decaf::KeyPair::from_secret_key(secret))))
+    }
+
+    /// Validates 56 secret key bytes and derives the paired `PublicKey`.
+    #[classmethod]
+    fn from_bytes(_cls: &Bound<'_, PyType>, data: Cow<'_, [u8]>) -> PyResult<Self> {
+        core_decaf::KeyPair::from_slice(&data)
+            .map(|kp| Self(Some(kp)))
+            .map_err(|e| map_domain_error(e, InvalidSecretKeyError::new_err))
+    }
+
+    /// Alias for `KeyPair.from_bytes`.
+    #[classmethod]
+    fn from_slice(cls: &Bound<'_, PyType>, data: Cow<'_, [u8]>) -> PyResult<Self> {
+        Self::from_bytes(cls, data)
+    }
+
+    /// Reduces 112 uniform bytes modulo `l` (RFC 9496 §5.4) into a `KeyPair`.
+    #[classmethod]
+    fn from_bytes_wide(_cls: &Bound<'_, PyType>, data: Cow<'_, [u8]>) -> PyResult<Self> {
+        core_decaf::KeyPair::from_slice_wide(&data)
+            .map(|kp| Self(Some(kp)))
+            .map_err(|e| map_domain_error(e, InvalidSecretKeyError::new_err))
+    }
+
+    /// Alias for `KeyPair.from_bytes_wide`.
+    #[classmethod]
+    fn from_wide_bytes(cls: &Bound<'_, PyType>, data: Cow<'_, [u8]>) -> PyResult<Self> {
+        Self::from_bytes_wide(cls, data)
+    }
+
+    /// Parses a 112-character hex secret key and derives the paired `PublicKey`.
+    #[classmethod]
+    fn from_hex(_cls: &Bound<'_, PyType>, hex_str: &str) -> PyResult<Self> {
+        core_decaf::KeyPair::from_str(hex_str)
+            .map(|kp| Self(Some(kp)))
+            .map_err(|e| InvalidSecretKeyError::new_err(e.to_string()))
+    }
+
+    /// Returns a copy of this key pair's `SecretKey`.
+    fn secret_key(&self) -> PyResult<SecretKey> {
+        Ok(SecretKey(Some(self.inner()?.secret_key().clone())))
+    }
+
+    /// Returns this key pair's derived `PublicKey`.
+    fn public_key(&self) -> PyResult<PublicKey> {
+        Ok(PublicKey(*self.inner()?.public_key()))
+    }
+
+    /// Returns a new additively tweaked `KeyPair`: `(sk + tweak mod l, pk + tweak * G)`.
+    fn tweak_add(&self, tweak: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let kp = self.inner()?;
+        let tw = extract_tweak(tweak)?;
+        kp.tweak_add(&tw)
+            .map(|out| Self(Some(out)))
+            .map_err(map_error)
+    }
+
+    /// Returns an independent copy of this key pair.
+    fn clone(&self) -> PyResult<Self> {
+        Ok(Self(Some(self.inner()?.clone())))
+    }
+
+    /// Explicitly wipes this key pair's secret material in memory.
+    fn zeroize(&mut self) {
+        if self.0.is_some() {
+            let placeholder_sk = core_decaf::SecretKey::from_scalar(&core_decaf::Scalar::ONE)
+                .expect("Scalar::ONE is a valid SecretKey");
+            let placeholder = core_decaf::KeyPair::from_secret_key(placeholder_sk);
+            self.0 = Some(placeholder);
+            self.0 = None;
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) {
+        self.zeroize();
+    }
+
+    fn __repr__(&self) -> &'static str {
+        if self.0.is_some() {
+            "KeyPair([REDACTED])"
+        } else {
+            "KeyPair([ZEROIZED])"
+        }
+    }
+}
+
+impl KeyPair {
+    fn inner(&self) -> PyResult<&core_decaf::KeyPair> {
+        self.0
+            .as_ref()
+            .ok_or_else(|| InvalidSecretKeyError::new_err("key pair has been zeroized"))
+    }
+}
+
+/// Compares two byte sequences in constant time when their lengths match.
+#[pyfunction]
+fn ct_eq(a: Cow<'_, [u8]>, b: Cow<'_, [u8]>) -> bool {
+    core_decaf::ct_eq(&a, &b)
+}
+
+/// Checks whether all bytes in `data` are zero in constant time.
+#[pyfunction]
+fn ct_is_zero(data: Cow<'_, [u8]>) -> bool {
+    core_decaf::ct_is_zero(&data)
+}
+
+/// Branchlessly orders two `PublicKey` objects in ascending lexicographical byte order.
+#[pyfunction]
+fn order_public_keys(a: &PublicKey, b: &PublicKey) -> (PublicKey, PublicKey) {
+    let (lo, hi) = core_decaf::order_public_keys(&a.0, &b.0);
+    (PublicKey(lo), PublicKey(hi))
+}
+
+/// Returns a new list of `PublicKey` objects sorted in ascending lexicographical byte order.
+#[pyfunction]
+fn sort_public_keys(pubkeys: &Bound<'_, PyAny>) -> PyResult<Vec<PublicKey>> {
+    let mut raw: Vec<core_decaf::PublicKey> = Vec::new();
+    for item in pubkeys.try_iter()? {
+        let obj = item?;
+        if let Ok(pk) = obj.extract::<PyRef<'_, PublicKey>>() {
+            raw.push(pk.0);
+        } else {
+            return Err(PyTypeError::new_err(
+                "sort_public_keys elements must be decaf448.PublicKey instances",
+            ));
+        }
+    }
+    core_decaf::sort_public_keys(&mut raw);
+    Ok(raw.into_iter().map(PublicKey).collect())
+}
+
 #[pymodule]
 fn _decaf448(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
+
+    m.add("SCALAR_LEN", core_decaf::SCALAR_LEN)?;
+    m.add("WIDE_SCALAR_LEN", core_decaf::WIDE_SCALAR_LEN)?;
+    m.add("ELEMENT_LEN", core_decaf::ELEMENT_LEN)?;
+    m.add("SECRET_KEY_LEN", core_decaf::SECRET_KEY_LEN)?;
+    m.add("PUBLIC_KEY_LEN", core_decaf::PUBLIC_KEY_LEN)?;
+    m.add("TWEAK_LEN", core_decaf::TWEAK_LEN)?;
 
     m.add("Decaf448Error", py.get_type::<Decaf448Error>())?;
     m.add("InvalidScalarError", py.get_type::<InvalidScalarError>())?;
@@ -761,6 +1032,12 @@ fn _decaf448(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SecretKey>()?;
     m.add_class::<PublicKey>()?;
     m.add_class::<Tweak>()?;
+    m.add_class::<KeyPair>()?;
+
+    m.add_function(wrap_pyfunction!(ct_eq, m)?)?;
+    m.add_function(wrap_pyfunction!(ct_is_zero, m)?)?;
+    m.add_function(wrap_pyfunction!(order_public_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(sort_public_keys, m)?)?;
 
     Ok(())
 }

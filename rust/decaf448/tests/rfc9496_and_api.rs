@@ -1,5 +1,9 @@
 use core::str::FromStr;
-use decaf448::{Element, Error, PublicKey, Scalar, SecretKey, Tweak};
+use decaf448::{
+    ELEMENT_LEN, Element, Error, KeyPair, Keypair, PUBLIC_KEY_LEN, PublicKey, SCALAR_LEN,
+    SECRET_KEY_LEN, Scalar, SecretKey, StackSeckey, TWEAK_LEN, Tweak, WIDE_SCALAR_LEN, ct_eq,
+    ct_is_zero, hex, order_public_keys, sort_public_keys, zeroize,
+};
 
 fn hex56(hex: &str) -> [u8; 56] {
     let cleaned: String = hex.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -271,6 +275,73 @@ fn keys_tweaking_homomorphism_cancellation_and_redaction() {
     assert!(!tw2.is_zero());
     tw2.zeroize();
     assert!(tw2.is_zero());
+}
+
+#[test]
+fn keypair_ordering_sorting_ct_and_hex_helpers() {
+    assert_eq!(SCALAR_LEN, 56);
+    assert_eq!(WIDE_SCALAR_LEN, 112);
+    assert_eq!(ELEMENT_LEN, 56);
+    assert_eq!(SECRET_KEY_LEN, 56);
+    assert_eq!(PUBLIC_KEY_LEN, 56);
+    assert_eq!(TWEAK_LEN, 56);
+
+    let kp_a = KeyPair::from_bytes_wide(&[0x33u8; 112]).unwrap();
+    let kp_b = Keypair::from_slice_wide(&[0x77u8; 112]).unwrap();
+    assert_eq!(kp_a.secret_key().public_key(), *kp_a.public_key());
+    assert_eq!(kp_a.secret_key().key_pair(), kp_a);
+    assert_eq!(kp_a.secret_key().keypair(), kp_a);
+    assert_eq!(
+        KeyPair::from_bytes(kp_a.secret_key().to_bytes()).unwrap(),
+        kp_a
+    );
+    assert_eq!(
+        KeyPair::from_secret_key_slice(kp_a.secret_key().as_bytes()).unwrap(),
+        kp_a
+    );
+    assert!(format!("{kp_a:?}").contains("[REDACTED]"));
+
+    let tweak = Tweak::from_bytes_wide(&[0x19u8; 112]);
+    let tweaked = kp_a.tweak_add(&tweak).unwrap();
+    assert_eq!(
+        tweaked.public_key(),
+        &kp_a.public_key().tweak_add(&tweak).unwrap()
+    );
+    let cancel = Tweak::from(-kp_a.secret_key().to_scalar());
+    assert_eq!(kp_a.tweak_add(&cancel), Err(Error::InvalidSecretKey));
+
+    let (lo1, hi1) = order_public_keys(kp_a.public_key(), kp_b.public_key());
+    let (lo2, hi2) = order_public_keys(kp_b.public_key(), kp_a.public_key());
+    assert_eq!((lo1, hi1), (lo2, hi2));
+    assert!(lo1 <= hi1);
+
+    let mut pks = [
+        PublicKey::from_bytes(hex56(RFC9496_B1_MULTIPLES[3])).unwrap(),
+        PublicKey::from_bytes(hex56(RFC9496_B1_MULTIPLES[1])).unwrap(),
+        PublicKey::from_bytes(hex56(RFC9496_B1_MULTIPLES[2])).unwrap(),
+    ];
+    sort_public_keys(&mut pks);
+    assert!(pks[0] <= pks[1] && pks[1] <= pks[2]);
+
+    let mut raw = [0xAAu8; 16];
+    assert!(!ct_is_zero(&raw));
+    assert!(ct_eq(&raw, &[0xAAu8; 16]));
+    assert!(!ct_eq(&raw, &[0xABu8; 16]));
+    zeroize(&mut raw);
+    assert!(ct_is_zero(&raw));
+
+    let decoded: [u8; 4] = hex::decode_hex("deadBEEF", true).unwrap();
+    assert_eq!(decoded, [0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(hex::decode_hex::<4>("deadzzef", true), Err(Error::InvalidHex));
+
+    let mut staged = StackSeckey::zeroed();
+    staged.copy_from_bytes(kp_a.secret_key().as_bytes());
+    assert!(!staged.as_ptr().is_null());
+    drop(staged);
+
+    let (sk_owned, pk_owned) = tweaked.into_parts();
+    assert_eq!(sk_owned.public_key(), pk_owned);
+    kp_a.zeroize();
 }
 
 #[test]

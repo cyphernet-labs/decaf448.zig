@@ -60,17 +60,17 @@ const TWO_P_LIMBS: [16]u32 = .{
 };
 
 /// Converts a 1-bit condition (`0` or `1`) to an all-zeros (`0x0000_0000`) or
-/// all-ones (`0xFFFF_FFFF`) 32-bit mask via a `*const volatile u32` barrier.
+/// all-ones (`0xFFFF_FFFF`) 32-bit mask via double `*const volatile u32` barriers.
 ///
-/// The volatile load prevents LLVM from recovering the boolean origin of the
-/// mask and lowering bitwise selection into secret-dependent branches.
+/// Routing both `cond` and the negated mask through `ctBarrierU32` prevents
+/// LLVM from recovering boolean value ranges or lowering bitwise selection into
+/// secret-dependent branches or memory accesses.
 pub inline fn ctMask(cond: u1) u32 {
     if (@inComptime()) {
         return 0 -% @as(u32, cond);
     }
-    var v: u32 = cond;
-    const p: *const volatile u32 = &v;
-    return 0 -% p.*;
+    const c: u32 = ctBarrierU32(cond);
+    return ctBarrierU32(0 -% c);
 }
 
 /// Passes a 32-bit secret integer through a `*const volatile u32` barrier so
@@ -377,7 +377,9 @@ pub const Fe = struct {
 
     /// Securely zeroes limb storage using a volatile wipe.
     pub fn zeroize(self: *Fe) void {
-        std.crypto.secureZero(u32, &self.limbs);
+        if (!@inComptime()) {
+            std.crypto.secureZero(u32, &self.limbs);
+        }
     }
 
     /// Computes `self^(2^n) mod p` via `n` repeated squarings.
