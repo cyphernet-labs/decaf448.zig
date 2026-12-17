@@ -18,17 +18,23 @@
 //!   group arithmetic, `Send` + `Sync` value semantics for sharing across `scope`.
 //! - Complete unified Edwards448 addition and complete doubling have zero
 //!   exceptional points for any inputs on `edwards448`.
-//! - Table-free scalar multiplication uses a fixed 446-iteration MSB-to-LSB
-//!   `tail return` double-and-always-add loop (guaranteed O(1) stack) with
-//!   volatile-barriered `ctSelect` (zero secret-dependent branches or lookups).
+//! - Constant-time scalar multiplication uses signed 4-bit fixed windows
+//!   (`recodeSigned4`, `d_k in [-8, 7]`) with unconditional linear constant-time
+//!   scans across all 8 table entries (`ctBarrierU32`, zero secret-dependent
+//!   branches or secret-indexed memory lookups) and `tail return` `O(1)` stack:
+//!   * `scalarMul`: 8-entry `CachedPoint` table (`111 * 4` doublings + `111` adds).
+//!   * `scalarMulBase`: `comptime`-derived `[8][8]AffinePoint` radix-2^56 comb
+//!     table normalized to `Z = 1` (`13 * 4 = 52` doublings + `112` `7M` mixed adds).
 //! - `scalarMulIo` / `scalarMulBaseIo` cooperatively yield and check cancellation
-//!   via `std.Io` at fixed public bit intervals (`every 64 iterations`), enabling
-//!   smooth stackful fiber interleaving and structured cancellation without
-//!   `async` function coloring or secret-dependent timing leaks.
+//!   via `std.Io` at 6 fixed public window checkpoints, enabling smooth stackful
+//!   fiber interleaving and structured cancellation without `async` function
+//!   coloring or secret-dependent timing leaks.
 
 const std = @import("std");
 const field = @import("field.gig");
 const Fe = field.Fe;
+const ctMask = field.ctMask;
+const ctBarrierU32 = field.ctBarrierU32;
 const scalar_mod = @import("scalar.gig");
 const Scalar = scalar_mod.Scalar;
 const SecretScalar = scalar_mod.SecretScalar;
@@ -109,7 +115,8 @@ const Point = struct {
         // C = d * T1 * T2 = -39081 * T1 * T2, so K = -C = 39081 * T1 * T2.
         const k = self.t.mul(other.t).mulSmall(D_ABS);
         const d = self.z.mul(other.z);
-        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(a).sub(b);
+        const ab = a.add(b);
+        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(ab);
         const f = d.add(k); // D - C
         const g = d.sub(k); // D + C
         const h = b.sub(a); // B - a * A, with a = +1
@@ -121,22 +128,56 @@ const Point = struct {
         };
     }
 
-    /// Complete dedicated doubling on `edwards448` (`a = +1`).
-    fn dbl(self: Point) Point {
-        const a = self.x.sq();
-        const b = self.y.sq();
-        const zz = self.z.sq();
-        const c = zz.add(zz);
-        const e = self.x.add(self.y).sq().sub(a).sub(b);
-        const g = a.add(b);
-        const f = g.sub(c);
-        const h = a.sub(b);
+    /// Complete unified addition with a `CachedPoint` whose `kt = D_ABS * T2`
+    /// has already been pre-multiplied (`8M`, zero `mulSmall`).
+    inline fn addCached(self: Point, other: CachedPoint) Point {
+        const a = self.x.mul(other.x);
+        const b = self.y.mul(other.y);
+        const k = self.t.mul(other.kt);
+        const d = self.z.mul(other.z);
+        const ab = a.add(b);
+        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(ab);
+        const f = d.add(k);
+        const g = d.sub(k);
+        const h = b.sub(a);
         return .{
             .x = e.mul(f),
             .y = g.mul(h),
             .z = f.mul(g),
             .t = e.mul(h),
         };
+    }
+
+    /// Complete unified mixed addition with an `AffinePoint` (`Z2 = 1`, `7M`).
+    inline fn addAffine(self: Point, other: AffinePoint) Point {
+        const a = self.x.mul(other.x);
+        const b = self.y.mul(other.y);
+        const k = self.t.mul(other.kt);
+        const d = self.z;
+        const ab = a.add(b);
+        const e = self.x.add(self.y).mul(other.x.add(other.y)).sub(ab);
+        const f = d.add(k);
+        const g = d.sub(k);
+        const h = b.sub(a);
+        return .{
+            .x = e.mul(f),
+            .y = g.mul(h),
+            .z = f.mul(g),
+            .t = e.mul(h),
+        };
+    }
+
+    /// Complete dedicated doubling on `edwards448` (`a = +1`, `4M + 4S`).
+    fn dbl(self: Point) Point {
+        const p: ProjPoint = .{ .x = self.x, .y = self.y, .z = self.z };
+        return p.dblExt();
+    }
+
+    /// Computes `16 * self` via 3 projective doublings (`3M + 4S`, skipping the
+    /// unused `T` coordinate) followed by 1 extended doubling (`4M + 4S`).
+    inline fn dbl4(self: Point) Point {
+        const p0: ProjPoint = .{ .x = self.x, .y = self.y, .z = self.z };
+        return p0.dbl().dbl().dbl().dblExt();
     }
 
     /// Additive inverse `-(X, Y, Z, T) = (-X, Y, Z, -T)` on `edwards448`.
@@ -149,15 +190,326 @@ const Point = struct {
         };
     }
 
-    /// Constant-time selection across all four coordinates.
+    /// Constant-time selection across all four coordinates using one volatile mask barrier.
     fn ctSelect(a: Point, b: Point, cond: u1) Point {
+        const m = ctMask(cond);
         return .{
-            .x = Fe.ctSelect(a.x, b.x, cond),
-            .y = Fe.ctSelect(a.y, b.y, cond),
-            .z = Fe.ctSelect(a.z, b.z, cond),
-            .t = Fe.ctSelect(a.t, b.t, cond),
+            .x = Fe.ctSelectMask(a.x, b.x, m),
+            .y = Fe.ctSelectMask(a.y, b.y, m),
+            .z = Fe.ctSelectMask(a.z, b.z, m),
+            .t = Fe.ctSelectMask(a.t, b.t, m),
         };
     }
+};
+
+/// Projective point `(X, Y, Z)` on `edwards448` used for consecutive doublings.
+const ProjPoint = struct {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+
+    inline fn dbl(self: ProjPoint) ProjPoint {
+        const a = self.x.sq();
+        const b = self.y.sq();
+        const zz = self.z.sq();
+        const c = zz.add(zz);
+        const g = a.add(b);
+        const e = self.x.add(self.y).sq().sub(g);
+        const f = g.sub(c);
+        const h = a.sub(b);
+        return .{
+            .x = e.mul(f),
+            .y = g.mul(h),
+            .z = f.mul(g),
+        };
+    }
+
+    inline fn dblExt(self: ProjPoint) Point {
+        const a = self.x.sq();
+        const b = self.y.sq();
+        const zz = self.z.sq();
+        const c = zz.add(zz);
+        const g = a.add(b);
+        const e = self.x.add(self.y).sq().sub(g);
+        const f = g.sub(c);
+        const h = a.sub(b);
+        return .{
+            .x = e.mul(f),
+            .y = g.mul(h),
+            .z = f.mul(g),
+            .t = e.mul(h),
+        };
+    }
+};
+
+/// Pre-scaled extended point `(X, Y, Z, D_ABS * T)` for variable-base windows.
+const CachedPoint = struct {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    kt: Fe,
+
+    const identity: CachedPoint = .{
+        .x = Fe.zero,
+        .y = Fe.one,
+        .z = Fe.one,
+        .kt = Fe.zero,
+    };
+
+    inline fn fromPoint(p: Point) CachedPoint {
+        return .{
+            .x = p.x,
+            .y = p.y,
+            .z = p.z,
+            .kt = p.t.mulSmall(D_ABS),
+        };
+    }
+
+    inline fn ctSelectMask(a: CachedPoint, b: CachedPoint, m: u32) CachedPoint {
+        return .{
+            .x = Fe.ctSelectMask(a.x, b.x, m),
+            .y = Fe.ctSelectMask(a.y, b.y, m),
+            .z = Fe.ctSelectMask(a.z, b.z, m),
+            .kt = Fe.ctSelectMask(a.kt, b.kt, m),
+        };
+    }
+
+    inline fn condNeg(self: CachedPoint, neg_cond: u1) CachedPoint {
+        const m = ctMask(neg_cond);
+        return .{
+            .x = Fe.ctSelectMask(self.x, self.x.neg(), m),
+            .y = self.y,
+            .z = self.z,
+            .kt = Fe.ctSelectMask(self.kt, self.kt.neg(), m),
+        };
+    }
+};
+
+/// Affine pre-scaled point `(x, y, D_ABS * x * y)` with implicit `Z = 1`.
+const AffinePoint = struct {
+    x: Fe,
+    y: Fe,
+    kt: Fe,
+
+    const identity: AffinePoint = .{
+        .x = Fe.zero,
+        .y = Fe.one,
+        .kt = Fe.zero,
+    };
+
+    inline fn ctSelectMask(a: AffinePoint, b: AffinePoint, m: u32) AffinePoint {
+        return .{
+            .x = Fe.ctSelectMask(a.x, b.x, m),
+            .y = Fe.ctSelectMask(a.y, b.y, m),
+            .kt = Fe.ctSelectMask(a.kt, b.kt, m),
+        };
+    }
+
+    inline fn condNeg(self: AffinePoint, neg_cond: u1) AffinePoint {
+        const m = ctMask(neg_cond);
+        return .{
+            .x = Fe.ctSelectMask(self.x, self.x.neg(), m),
+            .y = self.y,
+            .kt = Fe.ctSelectMask(self.kt, self.kt.neg(), m),
+        };
+    }
+};
+
+// ============================================================================
+// Pure Zero-`var` Signed 4-Bit Recoding & Constant-Time Linear Table Scans
+// ============================================================================
+
+const NibStep = struct { digit: i8, cout: u32 };
+const LimbDigits = struct { digits: [8]i8, cout: u32 };
+
+inline fn recodeNib(word: u32, shift: u5, cin: u32) NibStep {
+    const nib: u32 = (word >> shift) & 0xF;
+    const sum: u32 = nib +% cin;
+    const cout: u32 = (sum +% 8) >> 4;
+    const signed_d: i32 = @as(i32, @intCast(sum)) -% (@as(i32, @intCast(cout)) << 4);
+    return .{ .digit = @intCast(signed_d), .cout = cout };
+}
+
+inline fn recodeLimb(word: u32, cin: u32) LimbDigits {
+    const n0 = recodeNib(word, 0, cin);
+    const n1 = recodeNib(word, 4, n0.cout);
+    const n2 = recodeNib(word, 8, n1.cout);
+    const n3 = recodeNib(word, 12, n2.cout);
+    const n4 = recodeNib(word, 16, n3.cout);
+    const n5 = recodeNib(word, 20, n4.cout);
+    const n6 = recodeNib(word, 24, n5.cout);
+    const n7 = recodeNib(word, 28, n6.cout);
+    return .{
+        .digits = .{ n0.digit, n1.digit, n2.digit, n3.digit, n4.digit, n5.digit, n6.digit, n7.digit },
+        .cout = n7.cout,
+    };
+}
+
+/// Recodes a canonical 446-bit `Scalar` (`< l < 2^446`) into 112 signed radix-16
+/// digits in `[-8, 7]` in constant time with zero mutable state.
+fn recodeSigned4(scalar: Scalar) [112]i8 {
+    const l0 = recodeLimb(scalar.limbs[0], 0);
+    const l1 = recodeLimb(scalar.limbs[1], l0.cout);
+    const l2 = recodeLimb(scalar.limbs[2], l1.cout);
+    const l3 = recodeLimb(scalar.limbs[3], l2.cout);
+    const l4 = recodeLimb(scalar.limbs[4], l3.cout);
+    const l5 = recodeLimb(scalar.limbs[5], l4.cout);
+    const l6 = recodeLimb(scalar.limbs[6], l5.cout);
+    const l7 = recodeLimb(scalar.limbs[7], l6.cout);
+    const l8 = recodeLimb(scalar.limbs[8], l7.cout);
+    const l9 = recodeLimb(scalar.limbs[9], l8.cout);
+    const l10 = recodeLimb(scalar.limbs[10], l9.cout);
+    const l11 = recodeLimb(scalar.limbs[11], l10.cout);
+    const l12 = recodeLimb(scalar.limbs[12], l11.cout);
+    const l13 = recodeLimb(scalar.limbs[13], l12.cout);
+    return l0.digits ++ l1.digits ++ l2.digits ++ l3.digits ++
+        l4.digits ++ l5.digits ++ l6.digits ++ l7.digits ++
+        l8.digits ++ l9.digits ++ l10.digits ++ l11.digits ++
+        l12.digits ++ l13.digits;
+}
+
+inline fn eqMask32(secret_abs: u32, target: u32) u32 {
+    const x: u32 = secret_abs ^ target;
+    return 0 -% (((x | (0 -% x)) >> 31) ^ 1);
+}
+
+inline fn buildCachedTable8(base: Point) [8]CachedPoint {
+    const c0 = CachedPoint.fromPoint(base);
+    const p2 = base.dbl();
+    const c1 = CachedPoint.fromPoint(p2);
+    const p3 = p2.addCached(c0);
+    const c2 = CachedPoint.fromPoint(p3);
+    const p4 = p3.addCached(c0);
+    const c3 = CachedPoint.fromPoint(p4);
+    const p5 = p4.addCached(c0);
+    const c4 = CachedPoint.fromPoint(p5);
+    const p6 = p5.addCached(c0);
+    const c5 = CachedPoint.fromPoint(p6);
+    const p7 = p6.addCached(c0);
+    const c6 = CachedPoint.fromPoint(p7);
+    const p8 = p7.addCached(c0);
+    const c7 = CachedPoint.fromPoint(p8);
+    return .{ c0, c1, c2, c3, c4, c5, c6, c7 };
+}
+
+inline fn selectCached8(table: &[8]CachedPoint, digit: i8) CachedPoint {
+    const di: i32 = digit;
+    const bits: u32 = @bitCast(di);
+    const sign: u1 = @truncate(bits >> 31);
+    const sign_mask: u32 = 0 -% @as(u32, sign);
+    const abs_d: u32 = ctBarrierU32((bits ^ sign_mask) -% sign_mask);
+
+    const s0 = CachedPoint.ctSelectMask(CachedPoint.identity, table[0], eqMask32(abs_d, 1));
+    const s1 = CachedPoint.ctSelectMask(s0, table[1], eqMask32(abs_d, 2));
+    const s2 = CachedPoint.ctSelectMask(s1, table[2], eqMask32(abs_d, 3));
+    const s3 = CachedPoint.ctSelectMask(s2, table[3], eqMask32(abs_d, 4));
+    const s4 = CachedPoint.ctSelectMask(s3, table[4], eqMask32(abs_d, 5));
+    const s5 = CachedPoint.ctSelectMask(s4, table[5], eqMask32(abs_d, 6));
+    const s6 = CachedPoint.ctSelectMask(s5, table[6], eqMask32(abs_d, 7));
+    const s7 = CachedPoint.ctSelectMask(s6, table[7], eqMask32(abs_d, 8));
+    return s7.condNeg(sign);
+}
+
+inline fn selectAffine8(table: &[8]AffinePoint, digit: i8) AffinePoint {
+    const di: i32 = digit;
+    const bits: u32 = @bitCast(di);
+    const sign: u1 = @truncate(bits >> 31);
+    const sign_mask: u32 = 0 -% @as(u32, sign);
+    const abs_d: u32 = ctBarrierU32((bits ^ sign_mask) -% sign_mask);
+
+    const s0 = AffinePoint.ctSelectMask(AffinePoint.identity, table[0], eqMask32(abs_d, 1));
+    const s1 = AffinePoint.ctSelectMask(s0, table[1], eqMask32(abs_d, 2));
+    const s2 = AffinePoint.ctSelectMask(s1, table[2], eqMask32(abs_d, 3));
+    const s3 = AffinePoint.ctSelectMask(s2, table[3], eqMask32(abs_d, 4));
+    const s4 = AffinePoint.ctSelectMask(s3, table[4], eqMask32(abs_d, 5));
+    const s5 = AffinePoint.ctSelectMask(s4, table[5], eqMask32(abs_d, 6));
+    const s6 = AffinePoint.ctSelectMask(s5, table[6], eqMask32(abs_d, 7));
+    const s7 = AffinePoint.ctSelectMask(s6, table[7], eqMask32(abs_d, 8));
+    return s7.condNeg(sign);
+}
+
+fn dbl4N(p: Point, n: usize) Point {
+    if (n == 0) return p;
+    tail return dbl4N(p.dbl4(), n -% 1);
+}
+
+fn toAffineWithZInv(p: Point, z_inv: Fe) AffinePoint {
+    const x = p.x.mul(z_inv).reduce();
+    const y = p.y.mul(z_inv).reduce();
+    const kt = x.mul(y).mulSmall(D_ABS).reduce();
+    return .{ .x = x, .y = y, .kt = kt };
+}
+
+fn buildBaseSubtable(base: Point) [8]AffinePoint {
+    const p0 = base;
+    const p1 = base.dbl();
+    const p2 = p1.add(base);
+    const p3 = p2.add(base);
+    const p4 = p3.add(base);
+    const p5 = p4.add(base);
+    const p6 = p5.add(base);
+    const p7 = p6.add(base);
+
+    // Pure zero-`var` Montgomery batch inversion across all 8 non-zero `Z`s (1 `inv()`).
+    const pr0 = p0.z;
+    const pr1 = pr0.mul(p1.z);
+    const pr2 = pr1.mul(p2.z);
+    const pr3 = pr2.mul(p3.z);
+    const pr4 = pr3.mul(p4.z);
+    const pr5 = pr4.mul(p5.z);
+    const pr6 = pr5.mul(p6.z);
+    const pr7 = pr6.mul(p7.z);
+
+    const ia7 = pr7.inv();
+    const zi7 = ia7.mul(pr6);
+    const ia6 = ia7.mul(p7.z);
+    const zi6 = ia6.mul(pr5);
+    const ia5 = ia6.mul(p6.z);
+    const zi5 = ia5.mul(pr4);
+    const ia4 = ia5.mul(p5.z);
+    const zi4 = ia4.mul(pr3);
+    const ia3 = ia4.mul(p4.z);
+    const zi3 = ia3.mul(pr2);
+    const ia2 = ia3.mul(p3.z);
+    const zi2 = ia2.mul(pr1);
+    const ia1 = ia2.mul(p2.z);
+    const zi1 = ia1.mul(pr0);
+    const zi0 = ia1.mul(p1.z);
+
+    return .{
+        toAffineWithZInv(p0, zi0),
+        toAffineWithZInv(p1, zi1),
+        toAffineWithZInv(p2, zi2),
+        toAffineWithZInv(p3, zi3),
+        toAffineWithZInv(p4, zi4),
+        toAffineWithZInv(p5, zi5),
+        toAffineWithZInv(p6, zi6),
+        toAffineWithZInv(p7, zi7),
+    };
+}
+
+/// Comptime-derived radix-2^56 base-point table (`BASE_TABLE[b][j - 1] = j * 2^(56*b) * G`)
+/// normalized to `Z = 1` via batch inversion (zero hardcoded hex tables).
+const BASE_TABLE: [8][8]AffinePoint = blk: {
+    @setEvalBranchQuota(40_000_000);
+    const g0 = Element.generator.inner;
+    const g1 = dbl4N(g0, 14);
+    const g2 = dbl4N(g1, 14);
+    const g3 = dbl4N(g2, 14);
+    const g4 = dbl4N(g3, 14);
+    const g5 = dbl4N(g4, 14);
+    const g6 = dbl4N(g5, 14);
+    const g7 = dbl4N(g6, 14);
+    break :blk .{
+        buildBaseSubtable(g0),
+        buildBaseSubtable(g1),
+        buildBaseSubtable(g2),
+        buildBaseSubtable(g3),
+        buildBaseSubtable(g4),
+        buildBaseSubtable(g5),
+        buildBaseSubtable(g6),
+        buildBaseSubtable(g7),
+    };
 };
 
 // ============================================================================
@@ -180,7 +532,7 @@ pub const Element = struct {
     /// RFC 9496 §5 canonical generator (`2 * B`), constructed at `comptime` by
     /// decoding the canonical hex encoding `6666...6666 3333...3333`.
     pub const generator: Element = blk: {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(2_000_000);
         break :blk decode(GENERATOR_BYTES) catch unreachable;
     };
 
@@ -191,7 +543,7 @@ pub const Element = struct {
     /// (`LSB == 1`), and encodings whose `SQRT_RATIO_M1` check is non-square.
     pub fn decode(bytes: [56]u8) error{InvalidElement}!Element {
         const s = Fe.fromBytesCanonical(bytes) catch return error.InvalidElement;
-        if (s.isNegative()) return error.InvalidElement;
+        if ((bytes[0] & 1) != 0) return error.InvalidElement;
 
         const ss = s.sq();
         const u_1 = Fe.one.add(ss);
@@ -203,9 +555,10 @@ pub const Element = struct {
         if (!res.was_square) return error.InvalidElement;
 
         const invsqrt = res.root;
-        const u_3 = s.mulSmall(2).mul(invsqrt).mul(u_1).mul(SQRT_MINUS_D).ctAbs();
+        const invsqrt_u1 = invsqrt.mul(u_1);
+        const u_3 = s.add(s).mul(invsqrt_u1).mul(SQRT_MINUS_D).ctAbs();
         const x = u_3.mul(invsqrt).mul(u_2).mul(INVSQRT_MINUS_D);
-        const y = Fe.one.sub(ss).mul(invsqrt).mul(u_1);
+        const y = Fe.one.sub(ss).mul(invsqrt_u1);
         const t = x.mul(y);
 
         return .{
@@ -253,39 +606,48 @@ pub const Element = struct {
         return .{ .inner = self.inner.neg() };
     }
 
-    /// Table-free constant-time scalar multiplication `scalar * self`.
+    /// Constant-time variable-base scalar multiplication `scalar * self`.
     ///
-    /// Runs a fixed 446-iteration MSB-to-LSB `tail return` loop (O(1) stack) over
-    /// all 446 bits of canonical `scalar` (`< l < 2^446`).
+    /// Recodes `scalar` (`< l < 2^446`) into 112 signed 4-bit digits in `[-8, 7]`
+    /// and runs an O(1)-stack `tail return` window loop (`111` `dbl4` + `112`
+    /// constant-time 8-entry linear scans).
     pub fn scalarMul(self: Element, scalar: Scalar) Element {
-        return scalarMulLoop(self, scalar, 446, Element.identity);
+        const digits = recodeSigned4(scalar);
+        const table = buildCachedTable8(self.inner);
+        const acc0 = Point.identity.addCached(selectCached8(&table, digits[111]));
+        return .{ .inner = scalarMulWinLoop(&table, &digits, 111, acc0) };
     }
 
-    /// Table-free constant-time scalar multiplication borrowing an affine `SecretScalar`.
+    /// Constant-time variable-base scalar multiplication borrowing an affine `SecretScalar`.
     pub fn scalarMulSecret(self: Element, scalar: &SecretScalar) Element {
         return self.scalarMul(scalar.asScalar());
     }
 
-    /// Table-free constant-time base-point scalar multiplication `scalar * generator`.
+    /// Constant-time fixed-base scalar multiplication `scalar * generator` using the
+    /// `comptime`-derived `Z = 1` radix-2^56 `BASE_TABLE` (`52` doublings + `112` `7M` adds).
     pub fn scalarMulBase(scalar: Scalar) Element {
-        return Element.generator.scalarMul(scalar);
+        const digits = recodeSigned4(scalar);
+        return .{ .inner = scalarMulBaseLoop(&digits, 14, Point.identity) };
     }
 
-    /// Table-free constant-time base-point scalar multiplication borrowing a `SecretScalar`.
+    /// Constant-time fixed-base scalar multiplication borrowing a `SecretScalar`.
     pub fn scalarMulBaseSecret(scalar: &SecretScalar) Element {
-        return Element.generator.scalarMul(scalar.asScalar());
+        return Element.scalarMulBase(scalar.asScalar());
     }
 
     /// Cooperative stackful-coroutine scalar multiplication `scalar * self` without
     /// `async` function coloring.
     ///
     /// Yields to sibling fibers in the active `scope` and checks cancellation via
-    /// `io.yield()` at fixed, secret-independent 64-bit checkpoints (`bit_idx & 63 == 63`),
+    /// `io.yield()` at 6 fixed, secret-independent 16-window checkpoints (`win_idx & 15 == 15`),
     /// preserving constant-time execution with respect to `scalar` while keeping
     /// cooperative fiber schedulers responsive and cancelable.
     pub fn scalarMulIo(self: Element, scalar: Scalar, io: std.Io) std.Io.Cancelable!Element {
         try io.checkCancel();
-        return scalarMulIoLoop(self, scalar, io, 446, Element.identity);
+        const digits = recodeSigned4(scalar);
+        const table = buildCachedTable8(self.inner);
+        const acc0 = Point.identity.addCached(selectCached8(&table, digits[111]));
+        return .{ .inner = try scalarMulIoWinLoop(&table, &digits, io, 111, acc0) };
     }
 
     /// Cooperative stackful-coroutine scalar multiplication borrowing a `SecretScalar`.
@@ -293,14 +655,17 @@ pub const Element = struct {
         return self.scalarMulIo(scalar.asScalar(), io);
     }
 
-    /// Cooperative stackful-coroutine base-point scalar multiplication `scalar * generator`.
+    /// Cooperative stackful-coroutine base-point scalar multiplication `scalar * generator`,
+    /// yielding at 6 fixed public window checkpoints (`w = 11, 9, 7, 5, 3, 1`).
     pub fn scalarMulBaseIo(scalar: Scalar, io: std.Io) std.Io.Cancelable!Element {
-        return Element.generator.scalarMulIo(scalar, io);
+        try io.checkCancel();
+        const digits = recodeSigned4(scalar);
+        return .{ .inner = try scalarMulBaseIoLoop(&digits, io, 14, Point.identity) };
     }
 
     /// Cooperative stackful-coroutine base-point scalar multiplication borrowing a `SecretScalar`.
     pub fn scalarMulBaseSecretIo(scalar: &SecretScalar, io: std.Io) std.Io.Cancelable!Element {
-        return Element.generator.scalarMulIo(scalar.asScalar(), io);
+        return Element.scalarMulBaseIo(scalar.asScalar(), io);
     }
 
     /// Constant-time group equality per RFC 9496 §5.3.3 (`X1 * Y2 == Y1 * X2` in `F_p`).
@@ -319,32 +684,69 @@ pub const Element = struct {
     }
 };
 
-fn scalarMulLoop(base: Element, scalar: Scalar, i: u9, acc: Element) Element {
-    if (i == 0) return acc;
-    const bit_idx: u9 = i - 1;
-    const doubled = acc.dbl();
-    const added = doubled.add(base);
-    const next_acc = Element.ctSelect(doubled, added, scalar.bit(bit_idx));
-    tail return scalarMulLoop(base, scalar, bit_idx, next_acc);
+fn scalarMulWinLoop(
+    table: &[8]CachedPoint,
+    digits: &[112]i8,
+    k: usize,
+    acc: Point,
+) Point {
+    if (k == 0) return acc;
+    const win_idx = k -% 1;
+    const next_acc = acc.dbl4().addCached(selectCached8(table, digits[win_idx]));
+    tail return scalarMulWinLoop(table, digits, win_idx, next_acc);
 }
 
-fn scalarMulIoLoop(
-    base: Element,
-    scalar: Scalar,
+fn scalarMulIoWinLoop(
+    table: &[8]CachedPoint,
+    digits: &[112]i8,
     io: std.Io,
-    i: u9,
-    acc: Element,
-) std.Io.Cancelable!Element {
-    if (i == 0) return acc;
-    const bit_idx: u9 = i - 1;
-    // Public loop-counter checkpoint: independent of secret scalar bits.
-    if ((bit_idx & 63) == 63) {
+    k: usize,
+    acc: Point,
+) std.Io.Cancelable!Point {
+    if (k == 0) return acc;
+    const win_idx = k -% 1;
+    // Public window-counter checkpoint (`win_idx = 95, 79, 63, 47, 31, 15` -> 6 yields).
+    if ((win_idx & 15) == 15) {
         try io.yield();
     }
-    const doubled = acc.dbl();
-    const added = doubled.add(base);
-    const next_acc = Element.ctSelect(doubled, added, scalar.bit(bit_idx));
-    tail return scalarMulIoLoop(base, scalar, io, bit_idx, next_acc);
+    const next_acc = acc.dbl4().addCached(selectCached8(table, digits[win_idx]));
+    tail return scalarMulIoWinLoop(table, digits, io, win_idx, next_acc);
+}
+
+inline fn addBaseCombStep(digits: &[112]i8, w: usize, acc: Point) Point {
+    const a0 = acc.addAffine(selectAffine8(&BASE_TABLE[0], digits[0 * 14 +% w]));
+    const a1 = a0.addAffine(selectAffine8(&BASE_TABLE[1], digits[1 * 14 +% w]));
+    const a2 = a1.addAffine(selectAffine8(&BASE_TABLE[2], digits[2 * 14 +% w]));
+    const a3 = a2.addAffine(selectAffine8(&BASE_TABLE[3], digits[3 * 14 +% w]));
+    const a4 = a3.addAffine(selectAffine8(&BASE_TABLE[4], digits[4 * 14 +% w]));
+    const a5 = a4.addAffine(selectAffine8(&BASE_TABLE[5], digits[5 * 14 +% w]));
+    const a6 = a5.addAffine(selectAffine8(&BASE_TABLE[6], digits[6 * 14 +% w]));
+    return a6.addAffine(selectAffine8(&BASE_TABLE[7], digits[7 * 14 +% w]));
+}
+
+fn scalarMulBaseLoop(digits: &[112]i8, rem: usize, acc: Point) Point {
+    if (rem == 0) return acc;
+    const w = rem -% 1;
+    const shifted = if (w < 13) acc.dbl4() else acc;
+    const next_acc = addBaseCombStep(digits, w, shifted);
+    tail return scalarMulBaseLoop(digits, w, next_acc);
+}
+
+fn scalarMulBaseIoLoop(
+    digits: &[112]i8,
+    io: std.Io,
+    rem: usize,
+    acc: Point,
+) std.Io.Cancelable!Point {
+    if (rem == 0) return acc;
+    const w = rem -% 1;
+    // Public window-counter checkpoint (`w = 11, 9, 7, 5, 3, 1` -> 6 yields).
+    if ((w < 13) and ((w & 1) == 1)) {
+        try io.yield();
+    }
+    const shifted = if (w < 13) acc.dbl4() else acc;
+    const next_acc = addBaseCombStep(digits, w, shifted);
+    tail return scalarMulBaseIoLoop(digits, io, w, next_acc);
 }
 
 // ============================================================================
@@ -672,8 +1074,7 @@ test "cooperative stackful coroutine scalarMulIo yields deterministically and ho
     try testing.expect(via_io.eql(expected));
     try testing.expectEqual(expected.encode(), via_io.encode());
 
-    // 446 iterations hit `bit_idx & 63 == 63` exactly 7 times (bit_idx = 447 is not in 0..445;
-    // checkpoints hit at 383, 319, 255, 191, 127, 63 -> 6 yields).
+    // Fixed public checkpoints (`w = 11, 9, 7, 5, 3, 1` -> 6 yields).
     try testing.expectEqual(@as(u64, 6), fb.yieldCount());
 
     // When cancellation is requested, `scalarMulBaseIo` aborts cleanly with `error.Canceled`
@@ -685,4 +1086,29 @@ test "cooperative stackful coroutine scalarMulIo yields deterministically and ho
     const protected_res = try Element.scalarMulBaseSecretIo(&secret_s, io);
     _ = io.swapCancelProtection(prev);
     try testing.expectEqual(expected.encode(), protected_res.encode());
+}
+
+test "signed 4-bit recoding boundaries and comptime BASE_TABLE affine invariants" {
+    const minus_d = Fe.fromU32(D_ABS);
+    for (BASE_TABLE) |block| {
+        for (block) |pt| {
+            const x2 = pt.x.sq();
+            const y2 = pt.y.sq();
+            const lhs = x2.add(y2);
+            const rhs = Fe.one.sub(x2.mul(y2).mul(minus_d));
+            try testing.expect(lhs.ctEql(rhs));
+            try testing.expect(pt.kt.ctEql(pt.x.mul(pt.y).mulSmall(D_ABS)));
+        }
+    }
+
+    const edge_u32s = [_]u32{ 0, 1, 7, 8, 9, 15, 16, 17, 127, 128, 255, 256, 0x8888_8888, 0xFFFF_FFFF };
+    for (edge_u32s) |v| {
+        const s = scalarFromU32(v);
+        const by_base = Element.scalarMulBase(s);
+        const by_var = Element.generator.scalarMul(s);
+        try testing.expect(by_base.eql(by_var));
+        try testing.expectEqual(by_var.encode(), by_base.encode());
+    }
+    const lm1 = Scalar.zero.sub(Scalar.one);
+    try testing.expectEqual(Element.generator.scalarMul(lm1).encode(), Element.scalarMulBase(lm1).encode());
 }

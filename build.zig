@@ -63,6 +63,22 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_c_api_tests.step);
 
+    // Native benchmark executable (`zig build bench -Doptimize=ReleaseFast`).
+    const bench_step = b.step("bench", "Run native Decaf448 performance benchmarks");
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addImport("decaf448", mod);
+
+    const bench_exe = b.addExecutable(.{
+        .name = "decaf448-bench",
+        .root_module = bench_mod,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    bench_step.dependOn(&run_bench.step);
+
     // Freestanding 32-bit embedded cross-compilation verification (ARM Cortex-M4).
     const embedded_target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,

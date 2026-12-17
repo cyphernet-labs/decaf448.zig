@@ -53,7 +53,7 @@ pub const Scalar = struct {
     /// before checking the validation outcome.
     pub fn fromBytesCanonical(bytes: [56]u8) error{InvalidScalar}!Scalar {
         var limbs: [14]u32 = undefined;
-        for (0..14) |i| {
+        inline for (0..14) |i| {
             limbs[i] = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
         }
         var diff = subRaw(limbs, l_limbs);
@@ -73,7 +73,7 @@ pub const Scalar = struct {
     pub fn fromBytesWide(bytes: [112]u8) Scalar {
         var wide: [28]u32 = undefined;
         defer wipe(&wide);
-        for (0..28) |i| {
+        inline for (0..28) |i| {
             wide[i] = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
         }
         return reduce28Limbs(wide);
@@ -82,7 +82,7 @@ pub const Scalar = struct {
     /// Encodes this canonical scalar as 56 little-endian bytes.
     pub fn toBytes(self: Scalar) [56]u8 {
         var out: [56]u8 = undefined;
-        for (0..14) |i| {
+        inline for (0..14) |i| {
             std.mem.writeInt(u32, out[i * 4 ..][0..4], self.limbs[i], .little);
         }
         return out;
@@ -110,7 +110,7 @@ pub const Scalar = struct {
         const add_l_mask = ctMask(diff.borrow);
         var out: [14]u32 = undefined;
         var carry: u1 = 0;
-        for (0..14) |i| {
+        inline for (0..14) |i| {
             const masked_l = l_limbs[i] & add_l_mask;
             const s1 = @addWithOverflow(diff.limbs[i], masked_l);
             const s2 = @addWithOverflow(s1[0], carry);
@@ -134,10 +134,10 @@ pub const Scalar = struct {
         var prod: [28]u32 = @splat(0);
         defer wipe(&prod);
 
-        for (0..14) |i| {
+        inline for (0..14) |i| {
             var carry: u64 = 0;
             const a_i: u64 = self.limbs[i];
-            for (0..14) |j| {
+            inline for (0..14) |j| {
                 const acc: u64 = a_i *% @as(u64, other.limbs[j]) +% @as(u64, prod[i + j]) +% carry;
                 prod[i + j] = @truncate(acc);
                 carry = acc >> 32;
@@ -152,8 +152,8 @@ pub const Scalar = struct {
     /// Returns `true` iff `self == 0` via constant-time OR-reduction over all 14 limbs.
     pub fn isZero(self: Scalar) bool {
         var acc: u32 = 0;
-        for (self.limbs) |limb| {
-            acc |= limb;
+        inline for (0..14) |i| {
+            acc |= self.limbs[i];
         }
         // `(acc | -acc) >> 31` is 1 iff `acc != 0`, 0 iff `acc == 0`.
         const eq_zero: u1 = @truncate(((acc | (0 -% acc)) >> 31) ^ 1);
@@ -163,7 +163,7 @@ pub const Scalar = struct {
     /// Returns `true` iff `self == other` via constant-time XOR-OR-reduction over all 14 limbs.
     pub fn ctEql(self: Scalar, other: Scalar) bool {
         var diff: u32 = 0;
-        for (0..14) |i| {
+        inline for (0..14) |i| {
             diff |= self.limbs[i] ^ other.limbs[i];
         }
         const eq: u1 = @truncate(((diff | (0 -% diff)) >> 31) ^ 1);
@@ -206,10 +206,10 @@ inline fn wipe(buf: []u32) void {
 }
 
 /// Branchless 14-limb unsigned addition returning `(a + b mod 2^448, carry)`.
-fn addRaw(a: [14]u32, b: [14]u32) struct { limbs: [14]u32, carry: u1 } {
+inline fn addRaw(a: [14]u32, b: [14]u32) struct { limbs: [14]u32, carry: u1 } {
     var out: [14]u32 = undefined;
     var carry: u1 = 0;
-    for (0..14) |i| {
+    inline for (0..14) |i| {
         const s1 = @addWithOverflow(a[i], b[i]);
         const s2 = @addWithOverflow(s1[0], carry);
         out[i] = s2[0];
@@ -219,10 +219,10 @@ fn addRaw(a: [14]u32, b: [14]u32) struct { limbs: [14]u32, carry: u1 } {
 }
 
 /// Branchless 14-limb unsigned subtraction returning `(a - b mod 2^448, borrow)`.
-fn subRaw(a: [14]u32, b: [14]u32) struct { limbs: [14]u32, borrow: u1 } {
+inline fn subRaw(a: [14]u32, b: [14]u32) struct { limbs: [14]u32, borrow: u1 } {
     var out: [14]u32 = undefined;
     var borrow: u1 = 0;
-    for (0..14) |i| {
+    inline for (0..14) |i| {
         const d1 = @subWithOverflow(a[i], b[i]);
         const d2 = @subWithOverflow(d1[0], borrow);
         out[i] = d2[0];
@@ -232,14 +232,14 @@ fn subRaw(a: [14]u32, b: [14]u32) struct { limbs: [14]u32, borrow: u1 } {
 }
 
 /// Constant-time conditional subtraction of `l`: returns `x - l` if `x >= l`, else `x`.
-fn condSubL(x: [14]u32) [14]u32 {
+inline fn condSubL(x: [14]u32) [14]u32 {
     var diff = subRaw(x, l_limbs);
     defer wipe(&diff.limbs);
 
     // borrow == 1 iff x < l (keep x); borrow == 0 iff x >= l (select diff).
     const keep_x = ctMask(diff.borrow);
     var out: [14]u32 = undefined;
-    for (0..14) |i| {
+    inline for (0..14) |i| {
         out[i] = diff.limbs[i] ^ (keep_x & (x[i] ^ diff.limbs[i]));
     }
     return out;
@@ -249,12 +249,12 @@ fn condSubL(x: [14]u32) [14]u32 {
 /// `u32 * u32 -> u64` multiplies.
 ///
 /// Peak accumulator: `(2^32 - 1)^2 + 2*(2^32 - 1) = 2^64 - 1 < 2^64` (never overflows).
-fn mulC(comptime hi_len: usize, hi: [hi_len]u32) [hi_len + 7]u32 {
+inline fn mulC(comptime hi_len: usize, hi: [hi_len]u32) [hi_len + 7]u32 {
     var out: [hi_len + 7]u32 = @splat(0);
-    for (0..hi_len) |i| {
+    inline for (0..hi_len) |i| {
         var carry: u64 = 0;
         const h: u64 = hi[i];
-        for (0..7) |j| {
+        inline for (0..7) |j| {
             const acc: u64 = h *% @as(u64, c_limbs[j]) +% @as(u64, out[i + j]) +% carry;
             out[i + j] = @truncate(acc);
             carry = acc >> 32;
@@ -267,9 +267,9 @@ fn mulC(comptime hi_len: usize, hi: [hi_len]u32) [hi_len + 7]u32 {
 
 /// Adds the low 446 bits of `src` (`src[0..13]` and `src[13] & 0x3FFF_FFFF`)
 /// into `dst` (`dst_len >= 14`), propagating carry across all remaining limbs.
-fn addLow446(comptime dst_len: usize, dst: *[dst_len]u32, src: *const [14]u32) void {
+inline fn addLow446(comptime dst_len: usize, dst: *[dst_len]u32, src: *const [14]u32) void {
     var carry: u64 = 0;
-    for (0..13) |i| {
+    inline for (0..13) |i| {
         const sum: u64 = @as(u64, dst[i]) +% @as(u64, src[i]) +% carry;
         dst[i] = @truncate(sum);
         carry = sum >> 32;
@@ -277,7 +277,7 @@ fn addLow446(comptime dst_len: usize, dst: *[dst_len]u32, src: *const [14]u32) v
     const sum13: u64 = @as(u64, dst[13]) +% @as(u64, src[13] & 0x3FFF_FFFF) +% carry;
     dst[13] = @truncate(sum13);
     carry = sum13 >> 32;
-    for (14..dst_len) |i| {
+    inline for (14..dst_len) |i| {
         const sum: u64 = @as(u64, dst[i]) +% carry;
         dst[i] = @truncate(sum);
         carry = sum >> 32;
@@ -301,7 +301,7 @@ fn reduce28Limbs(wide: [28]u32) Scalar {
     // Round 1: 896 bits (28 limbs) -> < 2^674 (22 limbs).
     var hi1: [15]u32 = undefined;
     defer wipe(&hi1);
-    for (0..14) |i| {
+    inline for (0..14) |i| {
         hi1[i] = (wide[13 + i] >> 30) | (wide[14 + i] << 2);
     }
     hi1[14] = wide[27] >> 30;
@@ -314,7 +314,7 @@ fn reduce28Limbs(wide: [28]u32) Scalar {
     // Since X1 < 2^674, r1[21] <= 3 (bits 2..31 are 0), so hi2 fits in 8 limbs.
     var hi2: [8]u32 = undefined;
     defer wipe(&hi2);
-    for (0..8) |i| {
+    inline for (0..8) |i| {
         hi2[i] = (r1[13 + i] >> 30) | (r1[14 + i] << 2);
     }
 
@@ -327,18 +327,18 @@ fn reduce28Limbs(wide: [28]u32) Scalar {
     const hi3: u64 = (r2[13] >> 30) | (r2[14] << 2);
 
     var r3: [14]u32 = undefined;
-    for (0..13) |i| {
+    inline for (0..13) |i| {
         r3[i] = r2[i];
     }
     r3[13] = r2[13] & 0x3FFF_FFFF;
 
     var carry: u64 = 0;
-    for (0..7) |j| {
+    inline for (0..7) |j| {
         const acc: u64 = hi3 *% @as(u64, c_limbs[j]) +% @as(u64, r3[j]) +% carry;
         r3[j] = @truncate(acc);
         carry = acc >> 32;
     }
-    for (7..14) |j| {
+    inline for (7..14) |j| {
         const acc: u64 = @as(u64, r3[j]) +% carry;
         r3[j] = @truncate(acc);
         carry = acc >> 32;

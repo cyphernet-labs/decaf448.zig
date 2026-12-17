@@ -21,13 +21,13 @@ A memory-safe, constant-time **[Gig](https://gig-lang.org)** ([`UBIDECO/gig`](ht
   - Formatting via `{f}` requires `.redacted()` (`SecretKey([REDACTED])`), preventing accidental secret leakage into logs.
 - **Deep `freeze` for lock-free concurrent sharing:** `const shared_sk: frozen SecretKey = freeze(move sk);` consumes exclusive ownership and seals the key into a deeply immutable `frozen` value that can be shared across concurrent fibers or OS threads with zero locks and zero copies.
 - **Lexical `region` lifetimes:** Dynamic batch helpers such as `tweakAddPublicBatchRegion` allocate into a caller's `region name { ... }` (`std.lang.Region`) and return `region(r) []PublicKey`. Returning or storing that slice outside `region name` is rejected at compile time.
-- **Minimal, auditable `unsafe` boundary:** Field, scalar, curve, key, and concurrency modules contain **zero `unsafe` blocks** in their arithmetic—the only `unsafe` blocks in the pure-Gig library are the 3-line volatile constant-time mask barrier (`field.ctMask`), the volatile byte wiper (`field.wipeRawBytes` called by `deinit`), and the raw-pointer C FFI exports in `c_api.gig`.
+- **Minimal, auditable `unsafe` boundary:** Field, scalar, curve, key, and concurrency modules contain **zero `unsafe` blocks** in their arithmetic—the only `unsafe` blocks in the pure-Gig library are the volatile constant-time barriers (`field.ctMask`, `field.ctBarrierU32`), the 8x-unrolled volatile byte wiper (`field.wipeRawBytes` called by `deinit`), and the raw-pointer C FFI exports in `c_api.gig`.
 
 ### 2. Structured Concurrency & Stackful Coroutines (Zero `async` Coloring)
 
 Instead of `async`/`await` state machines and colored function signatures, `decaf448` integrates directly with Gig's stackful `std.Io` capability and `scope` / `spawn` / `join`:
 
-- **Cooperative stackful suspension (`*Io` methods):** `Element.scalarMulIo`, `Element.scalarMulBaseIo`, `SecretKey.publicKeyIo`, `PublicKey.tweakAddIo`, `derivePublicKeyIo`, and `tweakAddPublicIo` are ordinary functions taking `io: std.Io`. They yield and check cancellation at **fixed, secret-independent 64-bit loop checkpoints** (`(bit_idx & 63) == 63`), keeping fiber schedulers responsive without introducing secret-dependent branches.
+- **Cooperative stackful suspension (`*Io` methods):** `Element.scalarMulIo`, `Element.scalarMulBaseIo`, `SecretKey.publicKeyIo`, `PublicKey.tweakAddIo`, `derivePublicKeyIo`, and `tweakAddPublicIo` are ordinary functions taking `io: std.Io`. They yield and check cancellation at **6 fixed, secret-independent public window checkpoints** (`(win_idx & 15) == 15` in `scalarMulIo` and `(w < 13) and ((w & 1) == 1)` in `scalarMulBaseIo`), keeping fiber schedulers responsive without introducing secret-dependent branches.
 - **Runtime-agnostic `scope(io)`:** The exact same caller and library code runs:
   - **Cooperatively on stackful coroutines** when passed `std.Io.FiberBackend` (`Evented`), switching guarded 64 KiB fiber stacks in user space.
   - **In parallel across OS threads** when passed `std.Io.Threaded`, with zero code changes.
@@ -133,4 +133,7 @@ gig build-lib -target x86_64-linux -OReleaseFast \
 # 5. Portable C11 backend emission (`-ofmt=c`) for non-Linux hosts (e.g. macOS):
 gig build-lib -ofmt=c -OReleaseFast \
     -femit-bin=gig/gig-out/decaf448.c gig/src/c_api.gig
+
+# 6. Benchmark alongside Zig, C `libdecaf`, and Rust crates (see ../bench/README.md):
+GIG_BIN=/path/to/gig GIG_LIB_DIR=/path/to/gig/lib ./bench/run_compare.sh --with-libdecaf
 ```

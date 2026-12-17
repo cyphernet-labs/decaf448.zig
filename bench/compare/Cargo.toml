@@ -1,0 +1,21 @@
+[package]
+name = "decaf448-bench-compare"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Cross-implementation Decaf448 (RFC 9496) benchmark suite: Zig, Gig, C libdecaf, and Rust crates"
+
+[features]
+default = []
+with_gig = []
+with_libdecaf = []
+
+[dependencies]
+ed448-goldilocks = "0.9"
+ed448-goldilocks-plus = "0.18"
+cx448 = "0.1"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"

@@ -10,25 +10,33 @@
 //!   Because 2 limbs = 56 bits = 7 bytes, canonical 56-byte serialization packs
 //!   and unpacks cleanly across 8 aligned 7-byte chunks.
 //!
-//! Normalization invariant:
+//! Limb-bound invariant:
 //!   Every `Fe` accepted and returned by every operation satisfies:
-//!     0 <= limbs[i] < 2^28  (0x1000_0000)   for all i in 0..16.
-//!   Consequently, 0 <= val(a) <= 2^448 - 1 < 2*p = 2^449 - 2^225 - 2, so:
-//!   - Karatsuba Goldilocks products fit strictly below 2^62 in `u64` (zero `u128`,
-//!     only widening `u32 * u32 -> u64` multiplies).
-//!   - Canonical reduction to [0, p - 1] requires at most one conditional
-//!     subtraction of `p`.
+//!     0 <= limbs[i] < LIMB_BOUND  (2^28 + 256)   for all i in 0..16,
+//!   while canonical constructors/reducers (`fromU32`, `fromBytesCanonical`,
+//!   `reduce`, `ctAbs`) produce strictly normalized limbs `< 2^28`.
+//!   Consequently:
+//!   - `add` and `sub` fold carries in a single branchless parallel hop
+//!     (`carryHop32`) with zero serial dependency chain across limbs.
+//!   - 2-level `u32 * u32 -> u64` Karatsuba Goldilocks products (`mul`, `sq`)
+//!     fit strictly below 2^63 in `u64` (zero `u128` helpers on 32-bit MCUs)
+//!     and fold in two parallel hops (`carryHop64`).
+//!   - Canonical reduction to `[0, p - 1]` normalizes limbs to `< 2^28`
+//!     (`val(r) <= 2^448 - 1 < 2*p`) and performs one conditional subtraction of `p`.
 //!
 //! Constant-time guarantees:
 //!   - Zero secret-dependent branches or memory lookups (table-free).
 //!   - Zero division/modulo instructions and zero `u128` software helpers.
+//!   - Wrapping limb arithmetic (`+%`, `-%`, `*%`) under proven limb bounds so
+//!     debug/safe builds never emit limb-dependent overflow branches.
 //!   - All conditional selection routes through `ctMask` with a volatile barrier.
 
 const std = @import("std");
 
-/// Bit width and mask for each radix-2^28 limb.
+/// Bit width, radix mask, and weak-normalization upper bound for radix-2^28 limbs.
 const LIMB_BITS: u5 = 28;
 const LIMB_MASK: u32 = (1 << LIMB_BITS) - 1; // 0x0FFF_FFFF
+const LIMB_BOUND: u32 = (1 << LIMB_BITS) + 256; // 0x1000_0100 (< 2^29)
 
 /// Radix-2^28 representation of p = 2^448 - 2^224 - 1.
 /// All limbs are 2^28 - 1 except limb 8 (weight 2^224), which is 2^28 - 2.
@@ -40,8 +48,8 @@ const P_LIMBS: [16]u32 = .{
 };
 
 /// Radix-2^28 limbs of 2*p used as a positive bias in constant-time subtraction.
-/// Since every normalized limb is <= 2^28 - 1 and 2*p[i] >= 2^29 - 4,
-/// `a[i] + 2*p[i] - b[i]` lies strictly in [2^28 - 3, 3*2^28 - 3] (no underflow).
+/// Since every limb is `< 2^28 + 256` and `2*p[i] >= 2^29 - 4`,
+/// `a[i] + 2*p[i] - b[i]` lies strictly in `[2^28 - 259, 3*2^28 + 253]` (no underflow).
 const TWO_P_LIMBS: [16]u32 = .{
     0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE,
     0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE, 0x1FFF_FFFE,
@@ -54,7 +62,7 @@ const TWO_P_LIMBS: [16]u32 = .{
 ///
 /// The volatile load prevents LLVM from recovering the boolean origin of the
 /// mask and lowering bitwise selection into secret-dependent branches.
-pub fn ctMask(cond: u1) u32 {
+pub inline fn ctMask(cond: u1) u32 {
     if (@inComptime()) {
         return 0 -% @as(u32, cond);
     }
@@ -63,11 +71,22 @@ pub fn ctMask(cond: u1) u32 {
     return 0 -% p.*;
 }
 
+/// Passes a 32-bit secret integer through a `*const volatile u32` barrier so
+/// LLVM cannot track value ranges or emit secret-dependent branches across a
+/// constant-time table scan.
+pub inline fn ctBarrierU32(val: u32) u32 {
+    if (@inComptime()) {
+        return val;
+    }
+    var v: u32 = val;
+    const p: *const volatile u32 = &v;
+    return p.*;
+}
+
 /// Element of the Goldilocks prime field F_p (p = 2^448 - 2^224 - 1).
 ///
-/// Invariant: all 16 limbs satisfy `0 <= limbs[i] < (1 << 28)` at all public
-/// function boundaries. Values may be weakly reduced in `[0, 2^448 - 1]`
-/// (strictly `< 2*p`) until canonicalized by `reduce` or `toBytes`.
+/// Invariant: all 16 limbs satisfy `0 <= limbs[i] < LIMB_BOUND` (`2^28 + 256`)
+/// at all function boundaries, and `< 2^28` after `reduce` / `toBytes`.
 pub const Fe = struct {
     limbs: [16]u32,
 
@@ -78,7 +97,7 @@ pub const Fe = struct {
     pub const one: Fe = .{ .limbs = .{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
 
     /// Constructs a canonical field element from any 32-bit unsigned integer,
-    /// splitting bits `28..31` into `limbs[1]` so the `< 2^28` invariant holds.
+    /// splitting bits `28..31` into `limbs[1]` so `< 2^28` holds.
     pub fn fromU32(v: u32) Fe {
         var limbs: [16]u32 = @splat(0);
         limbs[0] = v & LIMB_MASK;
@@ -90,31 +109,32 @@ pub const Fe = struct {
     ///
     /// Inputs whose limbs are already `< 2^28` (including weakly-reduced values
     /// in `[p, 2^448 - 1]`) are preserved bit-for-bit; any limb `>= 2^28` is
-    /// folded modulo `p` so the normalization invariant always holds.
+    /// folded modulo `p` so `< LIMB_BOUND` always holds.
     pub fn fromLimbs(limbs: [16]u32) Fe {
         var acc: [16]u64 = undefined;
         inline for (0..16) |i| {
             acc[i] = limbs[i];
         }
-        return carryFold64(acc);
+        return carryHop64(acc);
     }
 
     /// Decodes a canonical 56-byte little-endian encoding of an element in
     /// `[0, p - 1]` (RFC 9496 §5). Rejects any encoding `>= p` in constant time.
     pub fn fromBytesCanonical(bytes: [56]u8) error{InvalidFieldElement}!Fe {
         var limbs: [16]u32 = undefined;
-        // Unpack 8 groups of 7 bytes (56 bits) -> 2 x 28-bit limbs.
-        inline for (0..8) |g| {
-            const b = g * 7;
-            limbs[2 * g] = @as(u32, bytes[b + 0]) |
-                (@as(u32, bytes[b + 1]) << 8) |
-                (@as(u32, bytes[b + 2]) << 16) |
-                (@as(u32, bytes[b + 3] & 0x0F) << 24);
-            limbs[2 * g + 1] = @as(u32, bytes[b + 3] >> 4) |
-                (@as(u32, bytes[b + 4]) << 4) |
-                (@as(u32, bytes[b + 5]) << 12) |
-                (@as(u32, bytes[b + 6]) << 20);
+        // Unpack 8 groups of 7 bytes (56 bits) -> 2 x 28-bit limbs using 64-bit little-endian loads.
+        inline for (0..7) |g| {
+            const chunk = std.mem.readInt(u64, bytes[g * 7 ..][0..8], .little);
+            limbs[2 * g] = @as(u32, @truncate(chunk)) & LIMB_MASK;
+            limbs[2 * g + 1] = @as(u32, @truncate(chunk >> LIMB_BITS)) & LIMB_MASK;
         }
+        const lo7 = std.mem.readInt(u32, bytes[49..53], .little);
+        const hi7 = @as(u32, bytes[52] >> 4) |
+            (@as(u32, bytes[53]) << 4) |
+            (@as(u32, bytes[54]) << 12) |
+            (@as(u32, bytes[55]) << 20);
+        limbs[14] = lo7 & LIMB_MASK;
+        limbs[15] = hi7;
 
         // Constant-time strict comparison `limbs < p`:
         // Subtract `P_LIMBS` in radix 2^28 across all 16 limbs.
@@ -126,7 +146,7 @@ pub const Fe = struct {
             const diff = limbs[i] -% P_LIMBS[i] -% borrow;
             borrow = diff >> 31;
         }
-        if (borrow == 0) {
+        if (ctMask(@truncate(borrow)) == 0) {
             return error.InvalidFieldElement;
         }
         return .{ .limbs = limbs };
@@ -135,7 +155,7 @@ pub const Fe = struct {
     /// Canonically reduces `self` modulo `p` into `[0, p - 1]` in constant time.
     ///
     /// Proof that one conditional subtraction suffices:
-    /// After `carryFold32`, every limb is `< 2^28`, so `val(r) <= 2^448 - 1`.
+    /// `carryFold32` normalizes every limb strictly to `< 2^28`, so `val(r) <= 2^448 - 1`.
     /// Since `2*p = 2^449 - 2^225 - 2 > 2^448 - 1`, we have `0 <= val(r) < 2*p`.
     /// Subtracting `p` once yields `r - p in [0, 2^224] < p` whenever `r >= p`.
     pub fn reduce(self: Fe) Fe {
@@ -175,44 +195,41 @@ pub const Fe = struct {
     }
 
     /// Constant-time field addition `(self + other) mod p`.
-    /// Input limbs `< 2^28` => sums `<= 2^29 - 2` => output limbs `< 2^28`.
-    pub fn add(self: Fe, other: Fe) Fe {
+    /// Input limbs `< 2^28 + 256` => sums `< 2^29 + 512` => `carryHop32` output `<= 2^28 + 3`.
+    pub inline fn add(self: Fe, other: Fe) Fe {
         var sum: [16]u32 = undefined;
         inline for (0..16) |i| {
-            sum[i] = self.limbs[i] + other.limbs[i];
+            sum[i] = self.limbs[i] +% other.limbs[i];
         }
-        return carryFold32(sum);
+        return carryHop32(sum);
     }
 
     /// Constant-time field subtraction `(self - other) mod p`.
     /// Adds `2*p` limbwise before subtracting `other`, keeping every limb
-    /// strictly in `[2^28 - 3, 3*2^28 - 3]` before folding back to `< 2^28`.
-    pub fn sub(self: Fe, other: Fe) Fe {
+    /// strictly in `[2^28 - 259, 3*2^28 + 253]` before folding to `<= 2^28 + 5`.
+    pub inline fn sub(self: Fe, other: Fe) Fe {
         var diff: [16]u32 = undefined;
         inline for (0..16) |i| {
-            diff[i] = self.limbs[i] + TWO_P_LIMBS[i] - other.limbs[i];
+            diff[i] = self.limbs[i] +% TWO_P_LIMBS[i] -% other.limbs[i];
         }
-        return carryFold32(diff);
+        return carryHop32(diff);
     }
 
     /// Constant-time additive inverse `(-self) mod p`.
-    pub fn neg(self: Fe) Fe {
+    pub inline fn neg(self: Fe) Fe {
         return zero.sub(self);
     }
 
-    /// Constant-time Karatsuba Goldilocks multiplication `(self * other) mod p`
-    /// using exclusively widening `u32 * u32 -> u64` products (zero `u128`).
+    /// Constant-time 2-level Karatsuba Goldilocks multiplication `(self * other) mod p`
+    /// using exclusively widening `u32 * u32 -> u64` products (144 muls, zero `u128`).
     ///
     /// With `a = a0 + phi*a1`, `b = b0 + phi*b1`, `phi = 2^224`, `phi^2 = phi + 1 (mod p)`:
     ///   P0 = a0 * b0,  P1 = a1 * b1,  P2 = (a0 + a1) * (b0 + b1).
-    /// Substituting `phi^2 = phi + 1` collapses Karatsuba to:
+    /// Substituting `phi^2 = phi + 1` collapses outer Karatsuba to:
     ///   a * b == (P0 + P1) + phi * (P2 - P0)  (mod p),
-    /// and splitting each `P_k = L_k + phi * H_k` yields:
-    ///   low  (0..7):  L0 + L1 + (H2 - H0)
-    ///   high (8..15): H1 + (L2 - L0) + H2
-    /// Every difference is term-by-term non-negative (`P2[k] >= P0[k]`) and every
-    /// accumulator is `<= 38 * (2^28 - 1)^2 < 2^62 < 2^64`.
-    pub fn mul(self: Fe, other: Fe) Fe {
+    /// and each 8-limb product splits again into three 4-limb Karatsuba products.
+    /// Every difference is term-by-term non-negative and every accumulator is `< 2^63`.
+    pub noinline fn mul(self: Fe, other: Fe) Fe {
         const a0 = self.limbs[0..8].*;
         const a1 = self.limbs[8..16].*;
         const b0 = other.limbs[0..8].*;
@@ -221,8 +238,8 @@ pub const Fe = struct {
         var sa: [8]u32 = undefined;
         var sb: [8]u32 = undefined;
         inline for (0..8) |i| {
-            sa[i] = a0[i] + a1[i]; // <= 2^29 - 2
-            sb[i] = b0[i] + b1[i]; // <= 2^29 - 2
+            sa[i] = a0[i] +% a1[i]; // < 2^29 + 512
+            sb[i] = b0[i] +% b1[i]; // < 2^29 + 512
         }
 
         const p0 = mul8(a0, b0);
@@ -232,24 +249,24 @@ pub const Fe = struct {
     }
 
     /// Constant-time multiplication `(self * k) mod p` by any `u32` scalar `k`.
-    /// Each limb product `limbs[i] * k <= (2^28 - 1) * (2^32 - 1) < 2^60 < 2^62`.
-    pub fn mulSmall(self: Fe, k: u32) Fe {
+    /// Each limb product `limbs[i] * k < (2^28 + 256) * 2^32 < 2^61`.
+    pub inline fn mulSmall(self: Fe, k: u32) Fe {
         var acc: [16]u64 = undefined;
         inline for (0..16) |i| {
-            acc[i] = @as(u64, self.limbs[i]) * @as(u64, k);
+            acc[i] = @as(u64, self.limbs[i]) *% @as(u64, k);
         }
-        return carryFold64(acc);
+        return carryHop64(acc);
     }
 
     /// Constant-time field squaring `(self^2) mod p` exploiting symmetry in the
-    /// three 8-limb Karatsuba sub-products (108 vs. 192 wide multiplies).
-    pub fn sq(self: Fe) Fe {
+    /// three 8-limb Karatsuba sub-products (108 `u32 * u32 -> u64` multiplies).
+    pub noinline fn sq(self: Fe) Fe {
         const a0 = self.limbs[0..8].*;
         const a1 = self.limbs[8..16].*;
 
         var sa: [8]u32 = undefined;
         inline for (0..8) |i| {
-            sa[i] = a0[i] + a1[i]; // <= 2^29 - 2, so 2 * sa[i] <= 2^30 - 4 < 2^32
+            sa[i] = a0[i] +% a1[i]; // < 2^29 + 512, so 2 * sa[i] < 2^30 + 1024 < 2^32
         }
 
         const p0 = sq8(a0);
@@ -283,14 +300,24 @@ pub const Fe = struct {
         return x223.sqn(223).mul(x222);
     }
 
-    /// Constant-time selection: returns `b` if `cond == 1`, `a` if `cond == 0`.
-    pub fn ctSelect(a: Fe, b: Fe, cond: u1) Fe {
-        const mask = ctMask(cond);
+    /// Multiplicative inverse `self^(p - 2) mod p` via `powP34` (`4 * ((p-3)/4) + 1 == p - 2`).
+    pub fn inv(self: Fe) Fe {
+        const e = self.powP34();
+        return self.mul(e.sq().sq());
+    }
+
+    /// Constant-time selection using a precomputed `0` / `0xFFFF_FFFF` mask.
+    pub inline fn ctSelectMask(a: Fe, b: Fe, mask: u32) Fe {
         var out: [16]u32 = undefined;
         inline for (0..16) |i| {
             out[i] = a.limbs[i] ^ (mask & (a.limbs[i] ^ b.limbs[i]));
         }
         return .{ .limbs = out };
+    }
+
+    /// Constant-time selection: returns `b` if `cond == 1`, `a` if `cond == 0`.
+    pub inline fn ctSelect(a: Fe, b: Fe, cond: u1) Fe {
+        return ctSelectMask(a, b, ctMask(cond));
     }
 
     /// Returns `true` iff `self == 0 (mod p)` in constant time.
@@ -301,8 +328,8 @@ pub const Fe = struct {
             acc |= r.limbs[i];
         }
         // `(acc | -acc) >> 31` is 1 iff `acc != 0`, 0 iff `acc == 0`.
-        const nonzero: u1 = @truncate((acc | (0 -% acc)) >> 31);
-        return @bitCast(nonzero ^ 1);
+        const eq_zero: u1 = @truncate(((acc | (0 -% acc)) >> 31) ^ 1);
+        return @bitCast(@as(u1, @truncate(ctMask(eq_zero))));
     }
 
     /// Returns `true` iff `self` is negative per RFC 9496 §2.1 `IS_NEGATIVE`,
@@ -310,7 +337,7 @@ pub const Fe = struct {
     pub fn isNegative(self: Fe) bool {
         const r = self.reduce();
         const lsb: u1 = @truncate(r.limbs[0]);
-        return @bitCast(lsb);
+        return @bitCast(@as(u1, @truncate(ctMask(lsb))));
     }
 
     /// Constant-time non-negative representative per RFC 9496 §2.1 `CT_ABS`.
@@ -318,7 +345,7 @@ pub const Fe = struct {
     pub fn ctAbs(self: Fe) Fe {
         const r = self.reduce();
         const is_neg: u1 = @truncate(r.limbs[0]);
-        const neg_r = r.neg();
+        const neg_r = r.neg().reduce();
         return ctSelect(r, neg_r, is_neg);
     }
 
@@ -332,93 +359,168 @@ pub const Fe = struct {
         std.crypto.secureZero(u32, &self.limbs);
     }
 
-    /// Computes `self^(2^n) mod p` via `n` repeated squarings.
+    /// Computes `self^(2^n) mod p` via `n` repeated squarings (4-way unrolled).
     fn sqn(self: Fe, n: usize) Fe {
         var r = self;
-        for (0..n) |_| {
+        var i: usize = 0;
+        while (i + 4 <= n) : (i += 4) {
+            r = r.sq().sq().sq().sq();
+        }
+        while (i < n) : (i += 1) {
             r = r.sq();
         }
         return r;
     }
 };
 
-/// Schoolbook 8x8 limb product using only `u32 * u32 -> u64` widens.
-/// For inputs `< 2^29`, every entry is `<= 8 * (2^29 - 2)^2 < 2^61 < 2^64`.
-fn mul8(a: [8]u32, b: [8]u32) [15]u64 {
-    var prod: [15]u64 = @splat(0);
-    for (0..8) |i| {
-        const ai = a[i];
-        for (0..8) |j| {
-            prod[i + j] += @as(u64, ai) * @as(u64, b[j]);
+/// Schoolbook 4x4 limb product using exclusively `u32 * u32 -> u64` widens (16 muls).
+/// For inputs `< 2^31`, every entry is `< 4 * 2^62 = 2^64` (for `< 2^30 + 1024`, `< 2^62.1`).
+inline fn mul4(a: [4]u32, b: [4]u32) [7]u64 {
+    var prod: [7]u64 = @splat(0);
+    inline for (0..4) |i| {
+        const ai: u64 = a[i];
+        inline for (0..4) |j| {
+            prod[i + j] +%= ai *% @as(u64, b[j]);
         }
     }
     return prod;
 }
 
-/// Symmetric 8-limb square using only `u32 * u32 -> u64` widens.
-/// Requires `a[i] < 2^31` (holds since `sa[i] <= 2^29 - 2`, `2 * sa[i] < 2^30`).
-fn sq8(a: [8]u32) [15]u64 {
+/// Karatsuba 8x8 limb product built from three `mul4` sub-products (48 muls vs. 64).
+/// Since `sa[i] = a0[i] + a1[i]` and `sb[j] = b0[j] + b1[j]` are `< 2^30 + 1024`,
+/// `q2[k] - q0[k] - q1[k] >= 0` term-by-term with zero unsigned underflow.
+inline fn mul8(a: [8]u32, b: [8]u32) [15]u64 {
+    const a0 = a[0..4].*;
+    const a1 = a[4..8].*;
+    const b0 = b[0..4].*;
+    const b1 = b[4..8].*;
+
+    var sa: [4]u32 = undefined;
+    var sb: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        sa[i] = a0[i] +% a1[i];
+        sb[i] = b0[i] +% b1[i];
+    }
+
+    const q0 = mul4(a0, b0);
+    const q1 = mul4(a1, b1);
+    const q2 = mul4(sa, sb);
+
+    var out: [15]u64 = @splat(0);
+    inline for (0..7) |k| {
+        out[k] +%= q0[k];
+        out[k + 4] +%= q2[k] -% q0[k] -% q1[k];
+        out[k + 8] +%= q1[k];
+    }
+    return out;
+}
+
+/// Unrolled symmetric 8-limb square using exclusively `u32 * u32 -> u64` widens (36 muls).
+/// Requires `a[i] < 2^31` (holds since `sa[i] < 2^29 + 512`, `2 * sa[i] < 2^30 + 1024`).
+inline fn sq8(a: [8]u32) [15]u64 {
     var prod: [15]u64 = @splat(0);
-    for (0..8) |i| {
+    inline for (0..8) |i| {
         const ai = a[i];
-        prod[2 * i] += @as(u64, ai) * @as(u64, ai);
+        prod[2 * i] +%= @as(u64, ai) *% @as(u64, ai);
         const ai2: u32 = ai << 1;
-        for (i + 1..8) |j| {
-            prod[i + j] += @as(u64, ai2) * @as(u64, a[j]);
+        inline for (i + 1..8) |j| {
+            prod[i + j] +%= @as(u64, ai2) *% @as(u64, a[j]);
         }
     }
     return prod;
 }
 
 /// Recombines Karatsuba Goldilocks sub-products `(P0, P1, P2)` using
-/// `phi^2 = phi + 1 (mod p)` and folds carries to `< 2^28`.
+/// `phi^2 = phi + 1 (mod p)` and folds carries to `< LIMB_BOUND`.
 ///
 /// Peak accumulator occurs at limb 8 (`m = 0`):
-///   `H1[0] + (L2[0] - L0[0]) + H2[0] <= (7 + 3 + 28) * (2^28 - 1)^2 < 38 * 2^56 < 2^62`.
-fn recombineKaratsuba(p0: [15]u64, p1: [15]u64, p2: [15]u64) Fe {
+///   `H1[0] + (L2[0] - L0[0]) + H2[0] <= 38 * (2^28 + 255)^2 < 39 * 2^56 < 2^62`.
+inline fn recombineKaratsuba(p0: [15]u64, p1: [15]u64, p2: [15]u64) Fe {
     var acc: [16]u64 = undefined;
 
     // Low half (limbs 0..7): L0 + L1 + (H2 - H0), with H[7] = 0.
     inline for (0..7) |m| {
-        acc[m] = p0[m] + p1[m] + (p2[m + 8] - p0[m + 8]);
+        acc[m] = p0[m] +% p1[m] +% (p2[m + 8] -% p0[m + 8]);
+        acc[8 + m] = p1[m + 8] +% (p2[m] -% p0[m]) +% p2[m + 8];
     }
-    acc[7] = p0[7] + p1[7];
+    acc[7] = p0[7] +% p1[7];
+    acc[15] = p2[7] -% p0[7];
 
-    // High half (limbs 8..15): H1 + (L2 - L0) + H2, with H[7] = 0.
-    inline for (0..7) |m| {
-        acc[8 + m] = p1[m + 8] + (p2[m] - p0[m]) + p2[m + 8];
-    }
-    acc[15] = p2[7] - p0[7];
-
-    return carryFold64(acc);
+    return carryHop64(acc);
 }
 
-/// Carry-folds 16 `u32` limbs (each `<= 3*2^28 - 3`, as produced by `add`, `sub`,
-/// `neg`, or `reduce`) modulo `p` so every output limb is strictly `< 2^28`.
+/// Single-hop parallel carry fold on 16 `u32` limbs (each `< 2^30`, as produced
+/// by `add` or `sub`) modulo `p = 2^448 - 2^224 - 1`.
 ///
-/// Proof of limb-bound invariant:
-/// - Pass 1 (`0..15`): every limb becomes `< 2^28` with top carry `c1 <= 2`.
+/// Splits every limb simultaneously into `lo[i] = acc[i] & LIMB_MASK` (`< 2^28`)
+/// and `hi[i] = acc[i] >> 28` (`<= 3`), wrapping `hi[15] * 2^448 == hi[15] * (2^224 + 1)`
+/// into limbs 0 and 8. Zero serial dependency chain across limbs; output `<= 2^28 + 5`.
+inline fn carryHop32(acc: [16]u32) Fe {
+    var out: [16]u32 = undefined;
+    out[0] = (acc[0] & LIMB_MASK) +% (acc[15] >> LIMB_BITS);
+    inline for (1..8) |i| {
+        out[i] = (acc[i] & LIMB_MASK) +% (acc[i - 1] >> LIMB_BITS);
+    }
+    out[8] = (acc[8] & LIMB_MASK) +% (acc[7] >> LIMB_BITS) +% (acc[15] >> LIMB_BITS);
+    inline for (9..16) |i| {
+        out[i] = (acc[i] & LIMB_MASK) +% (acc[i - 1] >> LIMB_BITS);
+    }
+    return .{ .limbs = out };
+}
+
+/// Two-hop parallel carry fold on 16 `u64` accumulators (each `< 2^62`) modulo `p`:
+/// - Hop 1: `acc[i] >> 28 < 2^34` => `t[i] < 2^28 + 2*2^34 < 2^36`.
+/// - Hop 2: `t[i] >> 28 <= 128` (`<= 78` for `mul`/`sq`) => `out[i] <= 2^28 + 255 < LIMB_BOUND`.
+/// Preserves inputs already `< 2^28` bit-for-bit (`acc[i] >> 28 == 0`).
+inline fn carryHop64(acc: [16]u64) Fe {
+    var t: [16]u64 = undefined;
+    t[0] = (acc[0] & LIMB_MASK) +% (acc[15] >> LIMB_BITS);
+    inline for (1..8) |i| {
+        t[i] = (acc[i] & LIMB_MASK) +% (acc[i - 1] >> LIMB_BITS);
+    }
+    t[8] = (acc[8] & LIMB_MASK) +% (acc[7] >> LIMB_BITS) +% (acc[15] >> LIMB_BITS);
+    inline for (9..16) |i| {
+        t[i] = (acc[i] & LIMB_MASK) +% (acc[i - 1] >> LIMB_BITS);
+    }
+
+    var out: [16]u32 = undefined;
+    out[0] = @as(u32, @truncate(t[0] & LIMB_MASK)) +% @as(u32, @truncate(t[15] >> LIMB_BITS));
+    inline for (1..8) |i| {
+        out[i] = @as(u32, @truncate(t[i] & LIMB_MASK)) +% @as(u32, @truncate(t[i - 1] >> LIMB_BITS));
+    }
+    out[8] = @as(u32, @truncate(t[8] & LIMB_MASK)) +% @as(u32, @truncate(t[7] >> LIMB_BITS)) +% @as(u32, @truncate(t[15] >> LIMB_BITS));
+    inline for (9..16) |i| {
+        out[i] = @as(u32, @truncate(t[i] & LIMB_MASK)) +% @as(u32, @truncate(t[i - 1] >> LIMB_BITS));
+    }
+    return .{ .limbs = out };
+}
+
+/// Strictly normalizes 16 `u32` limbs (each `< LIMB_BOUND`) modulo `p` so every
+/// output limb is strictly `< 2^28` (used by `reduce` prior to subtracting `p`).
+///
+/// Proof of `< 2^28` output invariant:
+/// - Pass 1 (`0..15`): every limb becomes `< 2^28` with top carry `c1 <= 1`.
 ///   Folding `c1 * 2^448 == c1 * (2^224 + 1) (mod p)` adds `c1` to limbs 0 and 8.
 /// - Pass 2 (`0..15`): top carry `c2 <= 1`. Moreover, `c2 == 1` requires limb 8
-///   to carry `1` through limbs `9..15`, which forces `t[8] <= c1 <= 2`.
+///   to carry `1` through limbs `9..15`, which forces `t[8] <= c1 <= 1`.
 /// - Final fold: `c2` is folded into limbs 0 and 8 and carried across `0..7`.
 ///   If `c2 == 0`, no carry occurs; if `c2 == 1`, limb 7 carries `<= 1` into
-///   limb 8, yielding `t[8] + carry_7 + c2 <= 2 + 1 + 1 = 4 < 2^28`.
+///   limb 8, yielding `t[8] + carry_7 + c2 <= 1 + 1 + 1 = 3 < 2^28`.
 fn carryFold32(acc: [16]u32) Fe {
     var t = acc;
 
     var c: u32 = 0;
     inline for (0..16) |i| {
-        c += t[i];
+        c +%= t[i];
         t[i] = c & LIMB_MASK;
         c >>= LIMB_BITS;
     }
-    t[0] += c;
-    t[8] += c;
+    t[0] +%= c;
+    t[8] +%= c;
 
     c = 0;
     inline for (0..16) |i| {
-        c += t[i];
+        c +%= t[i];
         t[i] = c & LIMB_MASK;
         c >>= LIMB_BITS;
     }
@@ -426,67 +528,24 @@ fn carryFold32(acc: [16]u32) Fe {
     const c2 = c;
     c = c2;
     inline for (0..8) |i| {
-        c += t[i];
+        c +%= t[i];
         t[i] = c & LIMB_MASK;
         c >>= LIMB_BITS;
     }
-    t[8] += c + c2;
+    t[8] +%= c +% c2;
 
     return .{ .limbs = t };
-}
-
-/// Carry-folds 16 `u64` accumulators (each `< 2^62`) modulo `p` so every output
-/// limb is strictly `< 2^28`.
-///
-/// Proof of limb-bound invariant:
-/// - Pass 1 (`0..15`): every limb becomes `< 2^28` with top carry `c1 < 2^35`.
-///   Folding `c1 * 2^448 == c1 * (2^224 + 1) (mod p)` adds `c1` to limbs 0 and 8.
-/// - Pass 2 (`0..15`): `c0 <= 128`, `c1..c7 <= 1`, `c8 <= 129`, `c9..c15 <= 1`.
-///   If `c2 = c15 == 1`, backward induction forces `c9 == 1`, which implies
-///   `t[9] = (old_t[9] + c8) - 2^28 <= 128`.
-/// - Final fold: `c2 <= 1` is folded into limbs 0 and 8 and carried through
-///   limbs `0..8`. If `c2 == 0`, no carry occurs; if `c2 == 1`, limb 8 carries
-///   `<= 1` into limb 9, where `t[9] + 1 <= 129 < 2^28`.
-fn carryFold64(acc: [16]u64) Fe {
-    var t = acc;
-
-    var c: u64 = 0;
-    inline for (0..16) |i| {
-        c += t[i];
-        t[i] = c & LIMB_MASK;
-        c >>= LIMB_BITS;
-    }
-    t[0] += c;
-    t[8] += c;
-
-    c = 0;
-    inline for (0..16) |i| {
-        c += t[i];
-        t[i] = c & LIMB_MASK;
-        c >>= LIMB_BITS;
-    }
-
-    const c2 = c;
-    c = c2;
-    inline for (0..8) |i| {
-        c += t[i];
-        t[i] = c & LIMB_MASK;
-        c >>= LIMB_BITS;
-    }
-    c += t[8] + c2;
-    t[8] = c & LIMB_MASK;
-    t[9] += c >> LIMB_BITS;
-
-    var out: [16]u32 = undefined;
-    inline for (0..16) |i| {
-        out[i] = @truncate(t[i]);
-    }
-    return .{ .limbs = out };
 }
 
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+fn expectBounded(fe: Fe) !void {
+    for (fe.limbs) |limb| {
+        try std.testing.expect(limb < LIMB_BOUND);
+    }
+}
 
 fn expectNormalized(fe: Fe) !void {
     for (fe.limbs) |limb| {
@@ -542,7 +601,8 @@ test "fromU32 and fromLimbs normalization" {
 
     // Unnormalized limbs (>= 2^28) are safely folded to maintain invariant.
     const big = Fe.fromLimbs(@splat(0xFFFF_FFFF));
-    try expectNormalized(big);
+    try expectBounded(big);
+    try expectNormalized(big.reduce());
 }
 
 test "canonical encoding and boundary values (0, 1, p-1, p, p+1, 2^448-1)" {
@@ -628,7 +688,8 @@ test "carry-fold worst-case double-wrap boundary chains" {
         tricky.mul(full_low_chain),
     };
     for (ops) |res| {
-        try expectNormalized(res);
+        try expectBounded(res);
+        try expectNormalized(res.reduce());
     }
 
     // Verify exact value: (2^448 - 1) == 2^224 (mod p), so (2^448 - 1)^2 == 2^448 == 2^224 + 1 (mod p).
@@ -702,17 +763,18 @@ test "algebraic laws and reference arithmetic vectors" {
     // mulSmall consistency with full mul across RFC 9496 constants and edge scalars.
     for ([_]u32{ 0, 1, 2, 4, 39081, 39082, 0x0FFF_FFFF, 0x1000_0000, 0xFFFF_FFFF }) |k| {
         const ms = a.mulSmall(k);
-        try expectNormalized(ms);
+        try expectBounded(ms);
+        try expectNormalized(ms.reduce());
         try std.testing.expect(ms.ctEql(a.mul(Fe.fromU32(k))));
     }
 
     // Limb-bound checks on all arithmetic outputs.
-    try expectNormalized(a.add(b));
-    try expectNormalized(a.sub(b));
-    try expectNormalized(a.neg());
-    try expectNormalized(a.mul(b));
-    try expectNormalized(a.sq());
-    try expectNormalized(pm1);
+    try expectBounded(a.add(b));
+    try expectBounded(a.sub(b));
+    try expectBounded(a.neg());
+    try expectBounded(a.mul(b));
+    try expectBounded(a.sq());
+    try expectBounded(pm1);
 }
 
 test "powP34: RFC 9496 SQRT_MINUS_D, INVSQRT_MINUS_D, and Fermat inverse" {
@@ -720,7 +782,7 @@ test "powP34: RFC 9496 SQRT_MINUS_D, INVSQRT_MINUS_D, and Fermat inverse" {
 
     // 39081^((p-3)/4) = +-1/sqrt(39081); ctAbs gives canonical even INVSQRT_MINUS_D.
     const raw_invsqrt = minus_d.powP34();
-    try expectNormalized(raw_invsqrt);
+    try expectBounded(raw_invsqrt);
     try std.testing.expectEqual(hexToBytes56(
         "d3978747a14450ac0c6b610e86db4410ea45e03d1d818f41e5ad59d7" ++
             "0da9452958d8a4c5f36a6fa5f83735f4a51cd46fa83fdd1dadf90b91",
@@ -781,9 +843,10 @@ test "powP34: RFC 9496 SQRT_MINUS_D, INVSQRT_MINUS_D, and Fermat inverse" {
     };
     for (samples) |x| {
         const e = x.powP34();
-        try expectNormalized(e);
+        try expectBounded(e);
         const inv = x.mul(e.sq().sq());
         try std.testing.expect(inv.mul(x).ctEql(Fe.one));
+        try std.testing.expect(x.inv().mul(x).ctEql(Fe.one));
     }
 
     // Zero edge case.

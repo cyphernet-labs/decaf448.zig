@@ -10,6 +10,8 @@ build-*/
 docgen_tmp/
 .zbscanhelper.zig
 rust/target/
+bench/compare/target/
+bench/compare/Cargo.lock
 python/target/
 python/dist/
 python/.venv/

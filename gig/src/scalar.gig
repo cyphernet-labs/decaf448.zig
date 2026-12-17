@@ -336,14 +336,14 @@ pub const SecretScalar = struct {
 // Pure Zero-`var` Limb Serialization & Solinas Reduction Helpers
 // ============================================================================
 
-fn readU32Le(bytes: []u8, offset: usize) u32 {
+inline fn readU32Le(bytes: []u8, offset: usize) u32 {
     return @as(u32, bytes[offset]) |
-        (@as(u32, bytes[offset + 1]) << 8) |
-        (@as(u32, bytes[offset + 2]) << 16) |
-        (@as(u32, bytes[offset + 3]) << 24);
+        (@as(u32, bytes[offset +% 1]) << 8) |
+        (@as(u32, bytes[offset +% 2]) << 16) |
+        (@as(u32, bytes[offset +% 3]) << 24);
 }
 
-fn writeU32Le(v: u32) [4]u8 {
+inline fn writeU32Le(v: u32) [4]u8 {
     return .{
         @truncate(v),
         @truncate(v >> 8),
@@ -352,7 +352,7 @@ fn writeU32Le(v: u32) [4]u8 {
     };
 }
 
-fn readLimbs14(bytes: &[56]u8) [14]u32 {
+pub inline fn readLimbs14(bytes: &[56]u8) [14]u32 {
     return .{
         readU32Le(bytes, 0),  readU32Le(bytes, 4),  readU32Le(bytes, 8),  readU32Le(bytes, 12),
         readU32Le(bytes, 16), readU32Le(bytes, 20), readU32Le(bytes, 24), readU32Le(bytes, 28),
@@ -361,7 +361,7 @@ fn readLimbs14(bytes: &[56]u8) [14]u32 {
     };
 }
 
-fn readLimbs28(bytes: &[112]u8) [28]u32 {
+inline fn readLimbs28(bytes: &[112]u8) [28]u32 {
     return .{
         readU32Le(bytes, 0),  readU32Le(bytes, 4),   readU32Le(bytes, 8),   readU32Le(bytes, 12),
         readU32Le(bytes, 16), readU32Le(bytes, 20),  readU32Le(bytes, 24),  readU32Le(bytes, 28),
