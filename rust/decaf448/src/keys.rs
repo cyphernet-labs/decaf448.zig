@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::str::FromStr;
@@ -14,6 +15,7 @@ use crate::scalar::Scalar;
 ///
 /// Automatically wiped from memory on [`Drop`] (or explicitly via
 /// [`SecretKey::zeroize`]), and redacts its contents in [`fmt::Debug`].
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct SecretKey(ffi::decaf448_seckey_t);
 
@@ -30,6 +32,22 @@ impl SecretKey {
 
     /// Byte length for uniform wide secret key derivation (`112`, RFC 9496 §5.4).
     pub const WIDE_LEN: usize = ffi::DECAF448_WIDE_SCALAR_LEN;
+
+    /// Constructs a [`SecretKey`] from a raw [`ffi::decaf448_seckey_t`] without re-validating.
+    ///
+    /// # Safety
+    ///
+    /// `raw.bytes` must encode a canonical non-zero scalar strictly in `[1, l - 1]`.
+    #[inline]
+    pub const unsafe fn from_ffi_unchecked(raw: ffi::decaf448_seckey_t) -> Self {
+        Self(raw)
+    }
+
+    /// Borrows the underlying [`ffi::decaf448_seckey_t`] FFI representation.
+    #[inline]
+    pub const fn as_ffi(&self) -> &ffi::decaf448_seckey_t {
+        &self.0
+    }
 
     /// Validates that `bytes` is a canonical non-zero secret key in `[1, l - 1]`.
     ///
@@ -115,9 +133,12 @@ impl SecretKey {
     /// Returns this secret key as a canonical [`Scalar`].
     #[inline]
     pub fn to_scalar(&self) -> Scalar {
-        Scalar::from_ffi_unchecked(ffi::decaf448_scalar_t {
-            bytes: self.0.bytes,
-        })
+        // SAFETY: `self` is guaranteed canonical in `[1, l - 1]`, which is a subset of `[0, l - 1]`.
+        unsafe {
+            Scalar::from_ffi_unchecked(ffi::decaf448_scalar_t {
+                bytes: self.0.bytes,
+            })
+        }
     }
 
     /// Derives the canonical [`PublicKey`] `P = sk * G` in constant time.
@@ -260,12 +281,29 @@ impl TryFrom<&Scalar> for SecretKey {
 }
 
 /// Canonical 56-byte RFC 9496 Decaf448 public key (`P = sk * G != I`).
+#[repr(transparent)]
 #[derive(Copy, Clone)]
 pub struct PublicKey(ffi::decaf448_pubkey_t);
 
 impl PublicKey {
     /// Canonical encoded byte length of a [`PublicKey`] (`56`).
     pub const LEN: usize = ffi::DECAF448_PUBKEY_LEN;
+
+    /// Constructs a [`PublicKey`] from a raw [`ffi::decaf448_pubkey_t`] without re-validating.
+    ///
+    /// # Safety
+    ///
+    /// `raw.bytes` must be a canonical non-identity RFC 9496 Decaf448 public key encoding.
+    #[inline]
+    pub const unsafe fn from_ffi_unchecked(raw: ffi::decaf448_pubkey_t) -> Self {
+        Self(raw)
+    }
+
+    /// Borrows the underlying [`ffi::decaf448_pubkey_t`] FFI representation.
+    #[inline]
+    pub const fn as_ffi(&self) -> &ffi::decaf448_pubkey_t {
+        &self.0
+    }
 
     /// Validates that `bytes` is a canonical non-identity RFC 9496 Decaf448 public key.
     ///
@@ -373,6 +411,20 @@ impl PartialEq for PublicKey {
 }
 
 impl Eq for PublicKey {}
+
+impl PartialOrd for PublicKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PublicKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.bytes.cmp(&other.0.bytes)
+    }
+}
 
 impl Hash for PublicKey {
     #[inline]
@@ -499,6 +551,7 @@ impl AsRef<[u8; PublicKey::LEN]> for PublicKey {
 /// Zero is a valid canonical tweak (representing the identity tweak).
 /// Automatically wiped from memory on [`Drop`] (or explicitly via [`Tweak::zeroize`]),
 /// and redacts its contents in [`fmt::Debug`].
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct Tweak(ffi::decaf448_tweak_t);
 
@@ -523,6 +576,22 @@ impl Tweak {
     #[inline]
     pub const fn zero() -> Self {
         Self::ZERO
+    }
+
+    /// Constructs a [`Tweak`] from a raw [`ffi::decaf448_tweak_t`] without re-validating.
+    ///
+    /// # Safety
+    ///
+    /// `raw.bytes` must encode a canonical tweak scalar strictly in `[0, l - 1]`.
+    #[inline]
+    pub const unsafe fn from_ffi_unchecked(raw: ffi::decaf448_tweak_t) -> Self {
+        Self(raw)
+    }
+
+    /// Borrows the underlying [`ffi::decaf448_tweak_t`] FFI representation.
+    #[inline]
+    pub const fn as_ffi(&self) -> &ffi::decaf448_tweak_t {
+        &self.0
     }
 
     /// Validates that `bytes` is a canonical tweak scalar in `[0, l - 1]`.
@@ -598,9 +667,12 @@ impl Tweak {
     /// Converts this tweak into a [`Scalar`].
     #[inline]
     pub fn to_scalar(&self) -> Scalar {
-        Scalar::from_ffi_unchecked(ffi::decaf448_scalar_t {
-            bytes: self.0.bytes,
-        })
+        // SAFETY: `self` is guaranteed canonical in `[0, l - 1]`.
+        unsafe {
+            Scalar::from_ffi_unchecked(ffi::decaf448_scalar_t {
+                bytes: self.0.bytes,
+            })
+        }
     }
 
     /// Returns `true` if `self == 0` in constant time.

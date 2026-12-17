@@ -51,3 +51,18 @@ pub use crate::element::Element;
 pub use crate::error::{Error, Result};
 pub use crate::keys::{PublicKey, SecretKey, Tweak};
 pub use crate::scalar::Scalar;
+
+// Compile-time layout assertions guaranteeing `#[repr(transparent)]` ABI equivalence.
+const _: () = {
+    use core::mem::{align_of, size_of};
+    assert!(size_of::<Scalar>() == size_of::<ffi::decaf448_scalar_t>());
+    assert!(align_of::<Scalar>() == align_of::<ffi::decaf448_scalar_t>());
+    assert!(size_of::<Element>() == size_of::<ffi::decaf448_element_t>());
+    assert!(align_of::<Element>() == align_of::<ffi::decaf448_element_t>());
+    assert!(size_of::<SecretKey>() == size_of::<ffi::decaf448_seckey_t>());
+    assert!(align_of::<SecretKey>() == align_of::<ffi::decaf448_seckey_t>());
+    assert!(size_of::<PublicKey>() == size_of::<ffi::decaf448_pubkey_t>());
+    assert!(align_of::<PublicKey>() == align_of::<ffi::decaf448_pubkey_t>());
+    assert!(size_of::<Tweak>() == size_of::<ffi::decaf448_tweak_t>());
+    assert!(align_of::<Tweak>() == align_of::<ffi::decaf448_tweak_t>());
+};

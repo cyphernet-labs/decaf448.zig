@@ -12,6 +12,7 @@ use crate::hex::{decode_hex_56, fmt_hex};
 ///
 /// Stored as a validated 56-byte canonical little-endian representation and
 /// automatically wiped from memory on [`Drop`] (or explicitly via [`Scalar::zeroize`]).
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct Scalar(pub(crate) ffi::decaf448_scalar_t);
 
@@ -39,13 +40,19 @@ impl Scalar {
         Self(ffi::decaf448_scalar_t { bytes })
     };
 
+    /// Constructs a [`Scalar`] from a raw [`ffi::decaf448_scalar_t`] without re-validating.
+    ///
+    /// # Safety
+    ///
+    /// `raw.bytes` must encode a canonical scalar strictly in `[0, l - 1]`.
     #[inline]
-    pub(crate) const fn from_ffi_unchecked(raw: ffi::decaf448_scalar_t) -> Self {
+    pub const unsafe fn from_ffi_unchecked(raw: ffi::decaf448_scalar_t) -> Self {
         Self(raw)
     }
 
+    /// Borrows the underlying [`ffi::decaf448_scalar_t`] FFI representation.
     #[inline]
-    pub(crate) const fn as_ffi(&self) -> &ffi::decaf448_scalar_t {
+    pub const fn as_ffi(&self) -> &ffi::decaf448_scalar_t {
         &self.0
     }
 

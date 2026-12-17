@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
@@ -14,6 +15,7 @@ use crate::scalar::Scalar;
 ///
 /// Wraps a validated 56-byte canonical RFC 9496 Section 5.3 encoding. Internal
 /// curve coordinates remain encapsulated inside `libdecaf448` per RFC 9496 §6.
+#[repr(transparent)]
 #[derive(Copy, Clone)]
 pub struct Element(pub(crate) ffi::decaf448_element_t);
 
@@ -46,6 +48,22 @@ impl Element {
     #[inline]
     pub const fn generator() -> Self {
         Self::GENERATOR
+    }
+
+    /// Constructs an [`Element`] from a raw [`ffi::decaf448_element_t`] without re-validating.
+    ///
+    /// # Safety
+    ///
+    /// `raw.bytes` must be a canonical 56-byte RFC 9496 Section 5.3.1 Decaf448 encoding.
+    #[inline]
+    pub const unsafe fn from_ffi_unchecked(raw: ffi::decaf448_element_t) -> Self {
+        Self(raw)
+    }
+
+    /// Borrows the underlying [`ffi::decaf448_element_t`] FFI representation.
+    #[inline]
+    pub const fn as_ffi(&self) -> &ffi::decaf448_element_t {
+        &self.0
     }
 
     /// Validates that `bytes` is a canonical 56-byte RFC 9496 Section 5.3.1 encoding.
@@ -194,6 +212,20 @@ impl PartialEq for Element {
 }
 
 impl Eq for Element {}
+
+impl PartialOrd for Element {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Element {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.bytes.cmp(&other.0.bytes)
+    }
+}
 
 impl Hash for Element {
     #[inline]

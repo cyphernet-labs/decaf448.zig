@@ -272,3 +272,30 @@ fn keys_tweaking_homomorphism_cancellation_and_redaction() {
     tw2.zeroize();
     assert!(tw2.is_zero());
 }
+
+#[test]
+fn repr_transparent_ffi_roundtrip_and_canonical_ordering() {
+    let sk1 = SecretKey::from_bytes(deterministic_scalar_bytes(13, 7, 0x11)).unwrap();
+    let sk2 = SecretKey::from_bytes(deterministic_scalar_bytes(29, 3, 0x22)).unwrap();
+    let pk1 = sk1.public_key();
+    let pk2 = sk2.public_key();
+    let tw = Tweak::from_bytes_wide(&[0x33u8; 112]);
+    let sc = sk1.to_scalar();
+    let el = pk1.to_element();
+
+    // SAFETY: each FFI value is obtained from a validated wrapper via `as_ffi()`.
+    unsafe {
+        assert_eq!(SecretKey::from_ffi_unchecked(*sk1.as_ffi()), sk1);
+        assert_eq!(PublicKey::from_ffi_unchecked(*pk1.as_ffi()), pk1);
+        assert_eq!(Tweak::from_ffi_unchecked(*tw.as_ffi()), tw);
+        assert_eq!(Scalar::from_ffi_unchecked(*sc.as_ffi()), sc);
+        assert_eq!(Element::from_ffi_unchecked(*el.as_ffi()), el);
+    }
+
+    // Lexicographical byte ordering on PublicKey and Element matches `.as_bytes()`.
+    assert_eq!(pk1.cmp(&pk2), pk1.as_bytes().cmp(pk2.as_bytes()));
+    assert_eq!(
+        pk1.to_element().cmp(&pk2.to_element()),
+        pk1.as_bytes().cmp(pk2.as_bytes())
+    );
+}
