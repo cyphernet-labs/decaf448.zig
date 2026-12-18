@@ -3,7 +3,7 @@
 *__NB: The library has not undergone a full audit yet; use it at your own risks.
 It is strictly advised against using the library in any production system.__*
 
-A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a memory-safe **[Gig](https://gig-lang.org)** implementation with structured concurrency and stackful coroutines (`gig/`), a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), a typed Python package (`decaf448`), a **Swift 6** package (`swift/`), a zero-dependency **JavaScript / TypeScript WebAssembly** package (`js/`), and a **Kotlin / JVM 22+ Project Panama FFM** package (`kotlin/`).
+A minimal, human-auditable, native Zig implementation of the **Decaf448** prime-order elliptic curve group ([RFC 9496](https://www.rfc-editor.org/rfc/rfc9496)), exporting a pure Zig module, a memory-safe **[Gig](https://gig-lang.org)** implementation with structured concurrency and stackful coroutines (`gig/`), a freestanding static C library (`libdecaf448.a` + `include/decaf448.h`), `no_std`-compatible Rust crates (`decaf448-ffi` + `decaf448`), a typed Python package (`decaf448`), a **Swift 6** package (`swift/`), a zero-dependency **JavaScript / TypeScript WebAssembly** package (`js/`), a **Kotlin / JVM 22+ Project Panama FFM** package (`kotlin/`), a **Go 1.24+** module (`go/`), and a **Flutter & Dart** native FFI package (`flutter/`).
 
 Designed for security-critical systems and bare-metal embedded targets:
 
@@ -263,6 +263,55 @@ Run tests or build a 6-platform Maven Central Portal `.zip` bundle:
 ./kotlin/scripts/package-maven.sh
 ```
 
+### Go Module (`go/` — `github.com/cyphernet-labs/decaf448.zig/go`)
+
+The [`go/`](go/README.md) directory provides a zero-dependency **Go 1.24+** module (`package decaf448`) with off-heap C-allocated `SecretBuffer` secret storage (`io.Closer` + `runtime.AddCleanup` + `decaf448_zeroize`), constant-time `OrderPublicKeys` / `SortPublicKeysInPlace`, reusable `StructLayout` & `LoadNativeLibrary` helpers, and zero-Zig 6-platform static `libdecaf448.a` packaging:
+
+```go
+import (
+	"bytes"
+	decaf448 "github.com/cyphernet-labs/decaf448.zig/go"
+)
+
+kp, err := decaf448.KeyPairFromWideBytes(bytes.Repeat([]byte{0x42}, decaf448.WideScalarLen))
+defer kp.Close()
+tweak, err := decaf448.TweakFromWideBytes(bytes.Repeat([]byte{0x07}, decaf448.WideScalarLen))
+defer tweak.Close()
+childKp, err := kp.TweakAdd(tweak)
+defer childKp.Close()
+```
+
+Run tests or stage a zero-Zig 6-platform statically linked Go module:
+
+```sh
+./go/scripts/test.sh
+./go/scripts/package.sh --version 0.2.0
+```
+
+### Flutter & Dart Package (`flutter/` — `decaf448` via `code_assets`)
+
+The [`flutter/`](flutter/README.md) directory provides a modern **Flutter & Dart 3.10+** `package_ffi` library (`package:decaf448/decaf448.dart`) bound to `libdecaf448` via Dart Build Hooks (`hook/build.dart` + `code_assets` + leaf `@Native` FFI) across **Android, iOS, macOS, Linux, and Windows**, with off-heap `SecretPointer` (`Finalizer` + `decaf448_zeroize`) and reusable `ScratchArena` & `Decaf448Ffi` helpers:
+
+```dart
+import 'dart:typed_data';
+import 'package:decaf448/decaf448.dart';
+
+final kp = KeyPair.fromWideBytes(Uint8List.fromList(List.filled(wideScalarLen, 0x42)));
+final tweak = Tweak.fromWideBytes(Uint8List.fromList(List.filled(wideScalarLen, 0x07)));
+final childKp = kp.tweakAdd(tweak);
+assert(childKp.publicKey() == kp.publicKey().tweakAdd(tweak));
+childKp.dispose();
+tweak.dispose();
+kp.dispose();
+```
+
+Run analyzer/tests or stage a 12-platform `pub.dev` bundle:
+
+```sh
+./flutter/scripts/test.sh
+./flutter/scripts/package.sh --version 0.2.0 --out-dir /tmp/decaf448-flutter
+```
+
 ### Gig Package (`gig/` — Memory-Safe + Stackful Coroutines)
 
 The [`gig/`](gig/README.md) directory provides a complete standalone implementation in **[Gig](https://gig-lang.org)** ([`UBIDECO/gig`](https://github.com/UBIDECO/gig)) with zero `var` / `&mut`, affine `unique` secret types (`SecretKey`, `Tweak`, `SecretScalar`) that wipe themselves automatically on scope exit (`deinit`), `freeze` deep immutability, lexical `region` arenas, and structured concurrency (`scope`, `spawn`, `join`) over cooperative stackful coroutines (`std.Io.FiberBackend`) or OS threads (`std.Io.Threaded`) without `async` function coloring:
@@ -295,15 +344,15 @@ Median latencies across 7 trials on Apple Silicon (`aarch64-macos`), verifying e
 
 | Operation | `decaf448.zig` | `decaf448 (Gig)` | `libdecaf (C)` | `ed448-goldilocks` | `ed448-goldilocks+` | `cx448` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scalar_mul` (56B) | 189.2 ns | **160.9 ns** | 947.1 ns | 317.0 ns | 621.9 ns | 6.74 us |
-| `scalar_reduce_wide` (112B) | 109.8 ns | **94.5 ns** | 508.9 ns | 427.0 ns | 1.22 us | 13.45 us |
-| `element_decode` (56B) | 7.97 us | 15.29 us | **6.41 us** | 8.22 us | 29.28 us | 24.00 us |
-| `element_add` (dec+add+enc) | 24.24 us | 46.36 us | **19.26 us** | 24.91 us | 88.04 us | 72.12 us |
-| `scalarmul_base` / keygen | 34.25 us | 83.08 us | **23.08 us** | 232.43 us | 538.91 us | 512.53 us |
-| `scalarmul_var` / ECDH | 95.67 us | 229.29 us | **78.51 us** | 241.43 us | 608.92 us | 536.08 us |
-| `pubkey_tweak_add` | 42.56 us | 99.18 us | **29.61 us** | 241.93 us | 561.80 us | 537.30 us |
+| `scalar_mul` (56B) | 188.7 ns | **163.0 ns** | 975.2 ns | 324.8 ns | 641.3 ns | 6.88 us |
+| `scalar_reduce_wide` (112B) | 115.9 ns | **96.1 ns** | 521.1 ns | 435.0 ns | 1.26 us | 13.73 us |
+| `element_decode` (56B) | 8.12 us | 15.59 us | **6.62 us** | 8.42 us | 29.86 us | 24.72 us |
+| `element_add` (dec+add+enc) | 24.89 us | 47.68 us | **19.55 us** | 25.67 us | 91.02 us | 74.00 us |
+| `scalarmul_base` / keygen | 35.03 us | 85.34 us | **23.71 us** | 238.66 us | 593.97 us | 526.61 us |
+| `scalarmul_var` / ECDH | 98.22 us | 233.43 us | **80.20 us** | 244.75 us | 623.84 us | 547.30 us |
+| `pubkey_tweak_add` | 44.24 us | 102.16 us | **30.28 us** | 246.65 us | 623.42 us | 549.97 us |
 
-Both `decaf448.zig` and `decaf448 (Gig)` use a single portable 32-bit `u32 * u32 -> u64` limb engine (zero `u128`, zero assembly) so identical code runs on 32-bit ARM Cortex-M4 MCUs and 64-bit hosts, whereas `libdecaf` (`arch_ref64`) and `ed448-goldilocks` (`fiat_u64_backend`) use 64-bit `__uint128_t` limbs. `decaf448.zig` writes its field products over 2-lane limb pairs, which SIMD-capable hosts (NEON here; SSE2/AVX2 on x86-64) evaluate two products per instruction: with strictly 32-bit limbs it is within 1.2x–1.5x of `libdecaf` on group operations and faster than all three Rust crates on every row. `decaf448 (Gig)` compiles through Gig's C backend, which lowers vectors to scalar loops, so it keeps the scalar 2-level Karatsuba field product. Both lead all implementations on $\mathbb{Z}_\ell$ scalar ops (4.6x–5.9x faster than `libdecaf`) and outperform all three Rust crates on `scalarmul_base` (Zig 6.8x–16x, Gig 2.8x–6.5x faster), `scalarmul_var`, and `pubkey_tweak_add`. See [`bench/README.md`](bench/README.md) for methodology and before/after optimization breakdowns.
+Both `decaf448.zig` and `decaf448 (Gig)` use a single portable 32-bit `u32 * u32 -> u64` limb engine (zero `u128`, zero assembly) so identical code runs on 32-bit ARM Cortex-M4 MCUs and 64-bit hosts, whereas `libdecaf` (`arch_ref64`) and `ed448-goldilocks` (`fiat_u64_backend`) use 64-bit `__uint128_t` limbs. `decaf448.zig` writes its field products over 2-lane limb pairs, which SIMD-capable hosts (NEON here; SSE2/AVX2 on x86-64) evaluate two products per instruction: with strictly 32-bit limbs it is within 1.2x–1.5x of `libdecaf` on group operations and faster than all three Rust crates on every row. `decaf448 (Gig)` compiles through Gig's C backend, which lowers vectors to scalar loops, so it keeps the scalar 2-level Karatsuba field product. Both lead all implementations on $\mathbb{Z}_\ell$ scalar ops (4.5x–6.0x faster than `libdecaf`) and outperform all three Rust crates on `scalarmul_base` (Zig 6.8x–17x, Gig 2.8x–7.0x faster), `scalarmul_var`, and `pubkey_tweak_add`. See [`bench/README.md`](bench/README.md) for methodology and before/after optimization breakdowns.
 
 ---
 

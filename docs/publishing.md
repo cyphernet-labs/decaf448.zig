@@ -1,6 +1,6 @@
 # Multi-Language Release & Publishing Guide (`decaf448`)
 
-This repository distributes **RFC 9496 Decaf448** (`libdecaf448`) across **Zig**, **C/C++**, **Rust (`crates.io`)**, **Python (`PyPI`)**, **Swift 6 (`Swift Package Registry` / `Swift Package Index`)**, **JavaScript & TypeScript (`npm` via WebAssembly)**, and **Kotlin / JVM 22+ (`Maven Central Portal` via Project Panama FFM)**.
+This repository distributes **RFC 9496 Decaf448** (`libdecaf448`) across **Zig**, **C/C++**, **Rust (`crates.io`)**, **Python (`PyPI`)**, **Swift 6 (`Swift Package Registry` / `Swift Package Index`)**, **JavaScript & TypeScript (`npm` via WebAssembly)**, **Kotlin / JVM 22+ (`Maven Central Portal` via Project Panama FFM)**, **Go (`pkg.go.dev`)**, and **Flutter & Dart (`pub.dev` via `code_assets`)**.
 
 All higher-level language bindings share a single source of truth—the freestanding Zig core in `src/` and C ABI in `include/decaf448.h`—and provide precompiled native/Wasm artifacts so **downstream consumers never need Zig installed**.
 
@@ -33,6 +33,14 @@ cargo test  --manifest-path rust/Cargo.toml --workspace --all-features
 # 6. Kotlin / JVM 22+ (Project Panama FFM + 6-platform Maven Central bundle)
 ./kotlin/scripts/test.sh
 ./kotlin/scripts/package-maven.sh
+
+# 7. Go 1.24+ (dynamic Zig FFI + zero-Zig static 6-platform Go module)
+./go/scripts/test.sh
+./go/scripts/package.sh --host-only
+
+# 8. Flutter & Dart (`code_assets` FFI + zero-Zig 12-platform `pub.dev` bundle)
+./flutter/scripts/test.sh
+./flutter/scripts/package.sh --host-only
 ```
 
 ---
@@ -94,4 +102,22 @@ npm publish --access public
 ```sh
 ./kotlin/scripts/package-maven.sh --version 0.2.0 --sign --gpg-key <YOUR_GPG_KEY_ID>
 # Upload kotlin/dist/decaf448-0.2.0-central-bundle.zip to https://central.sonatype.com
+```
+
+### G. Go (`pkg.go.dev` — `github.com/cyphernet-labs/decaf448.zig/go`)
+
+`./go/scripts/package.sh` cross-compiles freestanding zero-`libc` static `libdecaf448.a` archives for all **6 64-bit Go platforms** (`darwin_arm64`, `darwin_amd64`, `linux_amd64`, `linux_arm64`, `windows_amd64`, `windows_arm64`) and stages a standalone, symlink-free Go module whose `#cgo` directives link `libdecaf448.a` statically by default (requiring zero Zig for `go get` consumers):
+
+```sh
+./go/scripts/package.sh --version 0.2.0
+# Commit the staged `go/dist/decaf448` contents to a release branch/tag `go/v0.2.0`
+```
+
+### H. Flutter & Dart (`pub.dev` — `decaf448`)
+
+`./flutter/scripts/package.sh` cross-compiles prebuilt `libdecaf448` `CodeAsset` binaries across all **12 Android, iOS, macOS, Linux, and Windows** targets (`macos-arm64`, `macos-x64`, `ios-arm64`, `ios-arm64-simulator`, `ios-x64-simulator`, `android-arm64`, `android-arm`, `android-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`), stages a standalone package outside the monorepo's `.gitignore` scope, and verifies `ZIG=/nonexistent` tests plus `dart pub publish --dry-run`:
+
+```sh
+./flutter/scripts/package.sh --version 0.2.0 --out-dir /tmp/decaf448-flutter
+dart pub publish -C /tmp/decaf448-flutter
 ```

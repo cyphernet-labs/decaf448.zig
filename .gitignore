@@ -36,3 +36,8 @@ node_modules/
 *.tgz
 dist/
 */dist/
+go/prebuilt/
+flutter/.dart_tool/
+flutter/build/
+flutter/prebuilt/
+flutter/pubspec.lock

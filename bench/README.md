@@ -49,59 +49,59 @@ Every figure below is the median of 5 consecutive runs of `decaf448-bench-compar
 
 ### Optimization History (`aarch64-macos`)
 
-"Previous" is the signed-window / Karatsuba revision; "Current" adds the limb-pair field product, the shared completed-coordinate point formulas, the inlined squaring chain, and the barrier-protected vectorized table scan (Zig), and the completed-coordinate point formulas and barrier-protected table scan (Gig).
+"Previous" is the signed-window / Karatsuba revision; "Current" adds the limb-pair field product, the shared completed-coordinate point formulas, the inlined squaring chain, double volatile-barriered masks, and intermediate `Element` / aligned-buffer zeroization (Zig), and the completed-coordinate point formulas and barrier-protected table scan (Gig).
 
 | Operation (56B C ABI) | Zig Baseline | Zig Previous | Zig Current | vs. Previous | vs. Baseline |
 |---|---:|---:|---:|---:|---:|
-| `scalar_reduce_wide` (112B) | 161.8 ns | 105.3 ns | **109.8 ns** | 0.96x | **1.47x** |
-| `element_validate` / `decode` | 22.15 us | 12.76 us | **7.97 us** | 1.60x | **2.78x** |
-| `element_add` (dec+add+enc) | 67.35 us | 38.88 us | **24.24 us** | 1.60x | **2.78x** |
-| `scalarmul_base` / `pubkey_from_seckey` | 532.31 us | 67.34 us | **34.25 us** | 1.97x | **15.54x** |
-| `scalarmul_var` (ECDH) | 552.78 us | 200.51 us | **95.67 us** | 2.10x | **5.78x** |
-| `pubkey_tweak_add` | 580.64 us | 82.92 us | **42.56 us** | 1.95x | **13.64x** |
+| `scalar_reduce_wide` (112B) | 161.8 ns | 105.3 ns | **115.9 ns** | 0.91x | **1.40x** |
+| `element_validate` / `decode` | 22.15 us | 12.76 us | **8.12 us** | 1.57x | **2.73x** |
+| `element_add` (dec+add+enc) | 67.35 us | 38.88 us | **24.89 us** | 1.56x | **2.71x** |
+| `scalarmul_base` / `pubkey_from_seckey` | 532.31 us | 67.34 us | **35.03 us** | 1.92x | **15.20x** |
+| `scalarmul_var` (ECDH) | 552.78 us | 200.51 us | **98.22 us** | 2.04x | **5.63x** |
+| `pubkey_tweak_add` | 580.64 us | 82.92 us | **44.24 us** | 1.87x | **13.12x** |
 
 | Operation (56B C ABI) | Gig Baseline | Gig Previous | Gig Current | vs. Previous | vs. Baseline |
 |---|---:|---:|---:|---:|---:|
-| `scalar_reduce_wide` (112B) | 146.7 ns | 88.8 ns | **94.5 ns** | 0.94x | **1.55x** |
-| `element_validate` / `decode` | 21.16 us | 14.67 us | **15.29 us** | 0.96x | **1.38x** |
-| `element_add` (dec+add+enc) | 64.46 us | 44.37 us | **46.36 us** | 0.96x | **1.39x** |
-| `scalarmul_base` / `pubkey_from_seckey` | 514.48 us | 80.27 us | **83.08 us** | 0.97x | **6.19x** |
-| `scalarmul_var` (ECDH) | 532.68 us | 225.99 us | **229.29 us** | 0.99x | **2.32x** |
-| `pubkey_tweak_add` | 554.32 us | 96.28 us | **99.18 us** | 0.97x | **5.59x** |
+| `scalar_reduce_wide` (112B) | 146.7 ns | 88.8 ns | **96.1 ns** | 0.92x | **1.53x** |
+| `element_validate` / `decode` | 21.16 us | 14.67 us | **15.59 us** | 0.94x | **1.36x** |
+| `element_add` (dec+add+enc) | 64.46 us | 44.37 us | **47.68 us** | 0.93x | **1.35x** |
+| `scalarmul_base` / `pubkey_from_seckey` | 514.48 us | 80.27 us | **85.34 us** | 0.94x | **6.03x** |
+| `scalarmul_var` (ECDH) | 532.68 us | 225.99 us | **233.43 us** | 0.97x | **2.28x** |
+| `pubkey_tweak_add` | 554.32 us | 96.28 us | **102.16 us** | 0.94x | **5.43x** |
 
-Scalar arithmetic modulo $\ell$ and the Gig field arithmetic were not changed in the current revision; movements of a few percent in those rows (including `decode` for Gig) are code-placement noise between builds of the benchmark binary. Timed in isolation, `decode` in `decaf448.zig` is 7.47 us. The barrier on the Gig table scan adds about 7% executed instructions to base-point multiplication.
+Scalar arithmetic modulo $\ell$ and the Gig field arithmetic were not changed in the current revision (`decaf448_scalar_reduce_wide` in `c_api.zig` adds `wipeAligned` staging cleanup); movements of a few percent in unchanged rows (including `decode` for Gig) are code-placement and run-to-run variation. Timed in isolation, `decode` in `decaf448.zig` is 8.08 us. The barrier on the Gig table scan adds about 7% executed instructions to base-point multiplication.
 
 ### 6-Way Ecosystem Comparison (`aarch64-macos`)
 
 | Operation | `decaf448.zig` | `decaf448 (Gig)` | `libdecaf (C)` | `ed448-goldilocks` | `ed448-goldilocks+` | `cx448` |
 |---|---:|---:|---:|---:|---:|---:|
-| `scalar_mul` (56B) | 189.2 ns | **160.9 ns** | 947.1 ns | 317.0 ns | 621.9 ns | 6.74 us |
-| `scalar_reduce_wide` (112B) | 109.8 ns | **94.5 ns** | 508.9 ns | 427.0 ns | 1.22 us | 13.45 us |
-| `element_decode` (56B) | 7.97 us | 15.29 us | **6.41 us** | 8.22 us | 29.28 us | 24.00 us |
-| `element_add` (dec+add+enc) | 24.24 us | 46.36 us | **19.26 us** | 24.91 us | 88.04 us | 72.12 us |
-| `scalarmul_base` / keygen | 34.25 us | 83.08 us | **23.08 us** | 232.43 us | 538.91 us | 512.53 us |
-| `scalarmul_var` / ECDH | 95.67 us | 229.29 us | **78.51 us** | 241.43 us | 608.92 us | 536.08 us |
-| `pubkey_tweak_add` | 42.56 us | 99.18 us | **29.61 us** | 241.93 us | 561.80 us | 537.30 us |
+| `scalar_mul` (56B) | 188.7 ns | **163.0 ns** | 975.2 ns | 324.8 ns | 641.3 ns | 6.88 us |
+| `scalar_reduce_wide` (112B) | 115.9 ns | **96.1 ns** | 521.1 ns | 435.0 ns | 1.26 us | 13.73 us |
+| `element_decode` (56B) | 8.12 us | 15.59 us | **6.62 us** | 8.42 us | 29.86 us | 24.72 us |
+| `element_add` (dec+add+enc) | 24.89 us | 47.68 us | **19.55 us** | 25.67 us | 91.02 us | 74.00 us |
+| `scalarmul_base` / keygen | 35.03 us | 85.34 us | **23.71 us** | 238.66 us | 593.97 us | 526.61 us |
+| `scalarmul_var` / ECDH | 98.22 us | 233.43 us | **80.20 us** | 244.75 us | 623.84 us | 547.30 us |
+| `pubkey_tweak_add` | 44.24 us | 102.16 us | **30.28 us** | 246.65 us | 623.42 us | 549.97 us |
 
 ### Native Zig Microbenchmarks (`zig build bench -Doptimize=ReleaseFast`)
 
 | Operation | Previous | Current | Speedup |
 |---|---:|---:|---:|
-| `Element.add` (in-memory) | 384.4 ns | **186.5 ns** | 2.06x |
-| `Element.dbl` (in-memory) | 290.8 ns | **144.2 ns** | 2.02x |
-| `Element.decode` (56B) | 13.23 us | **7.49 us** | 1.77x |
-| `Element.encode` (56B) | 13.38 us | **7.56 us** | 1.77x |
-| `Element.scalarMulBase` (point) | 54.50 us | **26.35 us** | 2.07x |
-| `Element.scalarMul` (point) | 175.04 us | **79.70 us** | 2.20x |
-| `derivePublicKey` (56B -> 56B) | 67.81 us | **34.41 us** | 1.97x |
-| `tweakAddPublic` (56B -> 56B) | 81.82 us | **42.45 us** | 1.93x |
-| scalarmul wire-to-wire (56B) | 201.95 us | **95.77 us** | 2.11x |
+| `Element.add` (in-memory) | 384.4 ns | **188.9 ns** | 2.03x |
+| `Element.dbl` (in-memory) | 290.8 ns | **146.3 ns** | 1.99x |
+| `Element.decode` (56B) | 13.23 us | **8.08 us** | 1.64x |
+| `Element.encode` (56B) | 13.38 us | **8.18 us** | 1.64x |
+| `Element.scalarMulBase` (point) | 54.50 us | **26.80 us** | 2.03x |
+| `Element.scalarMul` (point) | 175.04 us | **81.35 us** | 2.15x |
+| `derivePublicKey` (56B -> 56B) | 67.81 us | **34.99 us** | 1.94x |
+| `tweakAddPublic` (56B -> 56B) | 81.82 us | **43.51 us** | 1.88x |
+| scalarmul wire-to-wire (56B) | 201.95 us | **97.34 us** | 2.07x |
 
 ### Architectural Notes
 
 - **Unified 32-bit `u32 * u32 -> u64` vs. 64-bit `__uint128_t`:** Both `decaf448.zig` and `decaf448 (Gig)` intentionally use a **single unified 32-bit limb implementation** (`[16]u32` radix-$2^{28}$ for $\mathbb{F}_p$, `[14]u32` radix-$2^{32}$ for $\mathbb{Z}_\ell$) with **zero `u128` operations** and **zero architecture-specific assembly**, so the exact same audited code runs identically on 32-bit bare-metal MCUs (ARM Cortex-M4 `UMULL`/`UMLAL` without `__multi3` compiler-rt helpers) and 64-bit CPUs.
 - **Limb pairs in `decaf448.zig`:** `Fe.mul` / `Fe.sq` are schoolbook products over 8 limb pairs `limbs[m] + phi * limbs[m + 8]` ($\phi = 2^{224}$, $\phi^2 = \phi + 1$), written with portable 2-lane `@Vector` types. A product costs 256 (`mul`) or 144 (`sq`) `u32 x u32 -> u64` multiplies, but a SIMD target executes them two per instruction (128 / 72 NEON `umlal`). This matters on Apple Silicon in particular, where the scalar fused multiply-add that LLVM emits for the Karatsuba code (`umaddl`) runs at only about one per cycle, while NEON `umlal` runs at about 2.7 per cycle with two products each.
-- **Targets without SIMD (e.g. Cortex-M4):** the same source compiles to scalar multiplies. Under QEMU's Cortex-M4 emulation (executed-instruction counts, which are exact but not cycle-accurate), whole operations execute 2–8% more instructions than the previous revision (`ReleaseFast`: `scalarmul` +3.7%, `scalarmul_base` +7.5%, `pubkey_tweak_add` +6.7%, `element_add` +2.1%; `ReleaseSmall`: +6.5%, +7.2%, +6.5%, +2.6%), while the library is smaller than before (`.text` 152 KB -> 145 KB in `ReleaseFast`, 123 KB -> 110 KB in `ReleaseSmall`) and the largest stack frame (`Element.scalarMul`) drops from 19.7 KB to 9.6 KB (`ReleaseFast`) / 14.8 KB (`ReleaseSmall`).
+- **Targets without SIMD (e.g. Cortex-M4):** the same source compiles to scalar multiplies. Under QEMU's Cortex-M4 emulation (executed-instruction counts, which are exact but not cycle-accurate), whole operations execute 2–8% more instructions than the previous revision (`ReleaseFast`: `scalarmul` +3.7%, `scalarmul_base` +7.5%, `pubkey_tweak_add` +6.7%, `element_add` +2.1%; `ReleaseSmall`: +6.5%, +7.2%, +6.5%, +2.6%), while keeping compact code size (`.text` 152 KB in `ReleaseFast`, 123 KB -> 110 KB in `ReleaseSmall`) and reducing the largest stack frame (`Element.scalarMul`) from 19.7 KB to 9.6 KB (`ReleaseFast`) / 14.8 KB (`ReleaseSmall`).
 - **`decaf448 (Gig)` keeps the scalar field product:** Gig is built here through its C backend, which lowers `@Vector` operations to per-element C loops that `clang -O3` does not turn back into SIMD, so the limb-pair product would run as 256 scalar multiplies (measured: `mul` 64 ns vs. 38 ns). The Gig field module therefore still uses the 2-level Karatsuba product (144 multiplies), which is why its group operations did not move in this revision.
 - `libdecaf` (`arch_ref64`) and `ed448-goldilocks` (`fiat_u64_backend`) use 64-bit radix-$2^{56}$ limbs backed by `64 x 64 -> 128-bit` `__uint128_t` multiplies (16 wide multiplies per $\mathbb{F}_p$ Karatsuba product). With 32-bit limbs, `decaf448.zig` is now within 1.2x–1.5x of `libdecaf` on group operations; `decaf448 (Gig)` trails `libdecaf` by 2.4x–3.6x.
-- `decaf448.zig` **outperforms all three Rust crates on every benchmarked operation**, and `decaf448 (Gig)` outperforms them on `scalarmul_base`, `scalarmul_var`, `pubkey_tweak_add`, `scalar_mul`, and `scalar_reduce_wide`. Both outperform `libdecaf` by **4.6x–5.9x** on scalar arithmetic modulo $\ell$.
+- `decaf448.zig` **outperforms all three Rust crates on every benchmarked operation**, and `decaf448 (Gig)` outperforms them on `scalarmul_base`, `scalarmul_var`, `pubkey_tweak_add`, `scalar_mul`, and `scalar_reduce_wide`. Both outperform `libdecaf` by **4.5x–6.0x** on scalar arithmetic modulo $\ell$.

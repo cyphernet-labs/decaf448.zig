@@ -1,0 +1,34 @@
+name: decaf448
+description: >-
+  RFC 9496 Decaf448 prime-order elliptic curve group, scalar arithmetic, key
+  derivation, and homomorphic additive tweaking for Flutter and Dart.
+version: 0.2.0
+homepage: https://decaf448.org
+repository: https://github.com/cyphernet-labs/decaf448.zig/tree/main/flutter
+issue_tracker: https://github.com/cyphernet-labs/decaf448.zig/issues
+
+topics:
+  - cryptography
+  - elliptic-curve
+  - decaf448
+  - edwards448
+  - ffi
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  windows:
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  code_assets: ^2.0.0
+  ffi: ^2.1.4
+  hooks: ^2.2.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  test: ^1.28.0
