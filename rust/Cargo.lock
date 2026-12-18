@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "decaf448"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "decaf448-ffi",
 ]
 
 [[package]]
 name = "decaf448-ffi"
-version = "0.2.0"
+version = "0.3.0"
